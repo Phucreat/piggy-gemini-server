@@ -1,0 +1,564 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import time
+import uuid
+from typing import Any
+
+from fastapi import WebSocket, WebSocketDisconnect
+from google import genai
+from google.genai import types
+
+from audio_codec import (
+    OpusToPcmDecoder,
+    PcmToOpusEncoder,
+    pack_xiaozhi_audio,
+    unpack_xiaozhi_audio,
+)
+from config import ServerSettings
+from mcp_bridge import VALID_EMOTIONS, DeviceMcpBridge
+
+logger = logging.getLogger("piggy.session")
+
+# Lưu trữ Session Resumption Handle theo địa chỉ MAC (hiệu lực tới 2 giờ sau khi ngắt kết nối)
+SESSION_RESUMPTION_STORE: dict[str, tuple[str, float]] = {}
+RESUMPTION_TTL_SEC = 7000.0
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…。！？\n])\s+")
+
+
+def infer_emotion_from_text(text: str) -> str | None:
+    """Phân tích nhanh cảm xúc dự phòng từ phụ đề tiếng Việt/Anh nếu model chưa gọi tool."""
+    low = text.lower()
+    if any(w in low for w in ["yêu", "thương", "cưng", "nhớ", "love", "tim", "hôn"]):
+        return "loving"
+    if any(w in low for w in ["haha", "hihi", "hì hì", "cười", "vui quá", "tuyệt vời"]):
+        return "laughing"
+    if any(w in low for w in ["buồn", "tiếc", "khóc", "tội nghiệp", "xin lỗi", "sad"]):
+        return "sad"
+    if any(w in low for w in ["giận", "tức", "hư quá", "angry", "bực"]):
+        return "angry"
+    if any(w in low for w in ["ngủ", "ngáp", "khò khò", "mệt", "sleep"]):
+        return "sleepy"
+    if any(w in low for w in ["ủa", "ồ", "wow", "thật sao", "bất ngờ", "ngạc nhiên"]):
+        return "surprised"
+    if any(w in low for w in ["hmm", "để xem", "suy nghĩ", "nghĩ xem"]):
+        return "thinking"
+    if any(w in low for w in ["ủn ỉn", "vui", "chào", "nhảy", "vẫy đuôi"]):
+        return "happy"
+    return None
+
+
+class XiaozhiGeminiBridgeSession:
+    """Điều phối phiên hội thoại hai chiều thời gian thực giữa ESP32-S3 Xiaozhi và Gemini 3.8 Live."""
+
+    def __init__(
+        self,
+        websocket: WebSocket,
+        cfg: ServerSettings,
+        device_id: str,
+        client_id: str,
+        proto_version: int,
+    ) -> None:
+        self.ws = websocket
+        self.cfg = cfg
+        self.device_id = device_id
+        self.client_id = client_id
+        self.proto_version = proto_version
+        self.session_id = f"piggy-{uuid.uuid4().hex[:10]}"
+
+        self._ws_send_lock = asyncio.Lock()
+        self._closed = False
+        self._hello_received = asyncio.Event()
+        self._device_supports_mcp = True
+        self._device_supports_modern_mcp = True
+        self._audio_format = "opus"  # "opus" (ESP-IDF Xiaozhi) hoặc "pcm16" (Arduino IDE Sketch)
+        self._client_input_rate = cfg.input_sample_rate
+        self._pcm_out_buf = bytearray()
+
+        self.decoder = OpusToPcmDecoder(target_rate=cfg.input_sample_rate)
+        self.encoder = PcmToOpusEncoder(
+            sample_rate=cfg.output_sample_rate,
+            frame_duration_ms=cfg.opus_frame_duration_ms,
+        )
+        self.mcp = DeviceMcpBridge(self.send_ws_json)
+        self.mcp.session_id = self.session_id
+
+        # Hàng đợi đầu vào (PCM 16kHz / sự kiện điều khiển) & hàng đợi đầu ra (Opus 24kHz)
+        self._in_events: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=400)
+        self._out_opus_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=600)
+
+        self._tts_active = False
+        self._explicit_emotion_this_turn = False
+        self._in_transcript_buf = ""
+        self._out_transcript_buf = ""
+        self._pending_tool_calls = 0
+        self.last_emotion = "neutral"
+        self.last_transcript = ""
+
+    async def send_ws_json(self, data: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+        async with self._ws_send_lock:
+            if not self._closed:
+                await self.ws.send_text(payload)
+
+    async def send_ws_binary(self, raw_opus: bytes, timestamp_ms: int = 0) -> None:
+        if self._closed:
+            return
+        framed = pack_xiaozhi_audio(raw_opus, self.proto_version, timestamp_ms)
+        async with self._ws_send_lock:
+            if not self._closed:
+                await self.ws.send_bytes(framed)
+
+    async def inject_text_prompt(self, text: str) -> None:
+        """Cho phép gửi văn bản trực tiếp từ Dashboard máy tính để Lợn Con nói/biểu diễn."""
+        await self._in_events.put(("text", text))
+
+    def _clear_downlink_audio(self) -> None:
+        self.encoder.reset()
+        self._pcm_out_buf.clear()
+        while not self._out_opus_queue.empty():
+            try:
+                self._out_opus_queue.get_nowait()
+                self._out_opus_queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+
+    async def _start_tts_if_needed(self) -> None:
+        if not self._tts_active:
+            self._tts_active = True
+            await self.send_ws_json(
+                {"session_id": self.session_id, "type": "tts", "state": "start"}
+            )
+            # Chờ 35ms để ESP32 kịp chuyển sang kDeviceStateSpeaking, không làm rơi khung Opus đầu
+            await asyncio.sleep(0.035)
+
+    async def _finish_tts_if_needed(self) -> None:
+        if self._audio_format == "opus":
+            # Đẩy nốt phần đuôi PCM lẻ (<60ms) cuối câu
+            for tail_pkt in self.encoder.flush_tail():
+                await self._out_opus_queue.put(tail_pkt)
+        elif self._pcm_out_buf:
+            await self._out_opus_queue.put(bytes(self._pcm_out_buf))
+            self._pcm_out_buf.clear()
+
+        if self._out_transcript_buf.strip():
+            await self.send_ws_json(
+                {
+                    "session_id": self.session_id,
+                    "type": "tts",
+                    "state": "sentence_start",
+                    "text": self._out_transcript_buf.strip(),
+                }
+            )
+            self._out_transcript_buf = ""
+
+        # Chờ phát hết các gói Opus trong hàng đợi trước khi báo tts:stop cho ESP32
+        await self._out_opus_queue.join()
+        if self._tts_active:
+            await asyncio.sleep(0.12)
+            self._tts_active = False
+            await self.send_ws_json(
+                {"session_id": self.session_id, "type": "tts", "state": "stop"}
+            )
+        self._explicit_emotion_this_turn = False
+
+    async def _ws_reader_loop(self) -> None:
+        """Đọc liên tục khung JSON điều khiển & khung Binary Opus từ ESP32-S3."""
+        try:
+            while not self._closed:
+                msg = await self.ws.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+
+                if "text" in msg and msg["text"] is not None:
+                    await self._handle_device_json(msg["text"])
+                elif "bytes" in msg and msg["bytes"] is not None:
+                    if self._audio_format == "pcm16":
+                        pcm_in = msg["bytes"]
+                    else:
+                        opus_pkt = unpack_xiaozhi_audio(msg["bytes"], self.proto_version)
+                        pcm_in = self.decoder.decode(opus_pkt)
+                    if pcm_in and not self._in_events.full():
+                        await self._in_events.put(("audio", pcm_in))
+        except WebSocketDisconnect:
+            pass
+        except Exception as exc:
+            logger.debug("WS reader kết thúc (%s): %s", self.device_id, exc)
+        finally:
+            self._closed = True
+            await self._in_events.put(("close", None))
+            await self._out_opus_queue.put(None)
+
+    async def _handle_device_json(self, raw_text: str) -> None:
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return
+
+        msg_type = data.get("type")
+        if msg_type == "hello":
+            if "version" in data and isinstance(data["version"], int):
+                self.proto_version = data["version"]
+            features = data.get("features") or {}
+            self._device_supports_mcp = bool(features.get("mcp", True))
+            self._device_supports_modern_mcp = bool(features.get("mcp_20260728", True))
+            audio_params = data.get("audio_params") or {}
+            req_fmt = str(audio_params.get("format", "opus")).lower()
+            if req_fmt in {"pcm16", "pcm"}:
+                self._audio_format = "pcm16"
+                self._client_input_rate = int(audio_params.get("sample_rate", 24000))
+            else:
+                self._audio_format = "opus"
+                self._client_input_rate = self.cfg.input_sample_rate
+
+            # Phản hồi hello ngay lập tức để ESP32 mở kênh âm thanh
+            await self.send_ws_json(
+                {
+                    "type": "hello",
+                    "transport": "websocket",
+                    "session_id": self.session_id,
+                    "audio_params": {
+                        "format": self._audio_format,
+                        "sample_rate": self.cfg.output_sample_rate,
+                        "channels": 1,
+                        "frame_duration": self.cfg.opus_frame_duration_ms,
+                    },
+                }
+            )
+            self._hello_received.set()
+
+        elif msg_type == "mcp":
+            payload = data.get("payload")
+            if isinstance(payload, dict):
+                self.mcp.handle_device_mcp_message(payload)
+
+        elif msg_type == "listen":
+            state = data.get("state")
+            if state == "stop":
+                if self._audio_format == "opus":
+                    tail_pcm = self.decoder.flush()
+                    if tail_pcm and not self._in_events.full():
+                        await self._in_events.put(("audio", tail_pcm))
+                # Hybrid VAD: báo ngay cho Gemini Live biết người dùng đã dứt câu
+                await self._in_events.put(("audio_end", None))
+            elif state == "detect":
+                wake_text = data.get("text", "")
+                logger.info("[%s] Đánh thức bằng Wake Word: %s", self.device_id, wake_text)
+
+        elif msg_type == "abort":
+            logger.info("[%s] Người dùng ngắt lời (abort): %s", self.device_id, data.get("reason"))
+            self._clear_downlink_audio()
+            if self._tts_active:
+                self._tts_active = False
+                await self.send_ws_json(
+                    {"session_id": self.session_id, "type": "tts", "state": "stop"}
+                )
+
+    async def _opus_pacer_loop(self) -> None:
+        """Điều tiết tốc độ gửi các khung Opus 60ms đều đặn để bộ đệm RAM của ESP32 không bị tràn."""
+        frame_sec = (self.cfg.opus_frame_duration_ms - 4) / 1000.0  # ~56ms cho khung 60ms
+        next_deadline = time.monotonic()
+        ts_ms = 0
+
+        while not self._closed:
+            pkt = await self._out_opus_queue.get()
+            if pkt is None:
+                self._out_opus_queue.task_done()
+                break
+            try:
+                now = time.monotonic()
+                if now < next_deadline:
+                    await asyncio.sleep(next_deadline - now)
+                    next_deadline += frame_sec
+                else:
+                    next_deadline = now + frame_sec
+
+                await self.send_ws_binary(pkt, ts_ms)
+                ts_ms += self.cfg.opus_frame_duration_ms
+            finally:
+                self._out_opus_queue.task_done()
+
+    def _build_live_config(self) -> types.LiveConnectConfig:
+        # Khôi phục bộ nhớ phiên trước nếu chưa quá 2 giờ
+        resume_handle: str | None = None
+        cached = SESSION_RESUMPTION_STORE.get(self.device_id)
+        if cached and (time.time() - cached[1] < RESUMPTION_TTL_SEC):
+            resume_handle = cached[0]
+            logger.info("[%s] Khôi phục bộ nhớ hội thoại Gemini Live (Session Resumption)", self.device_id)
+
+        kwargs: dict[str, Any] = {
+            "response_modalities": ["AUDIO"],
+            "system_instruction": types.Content(
+                parts=[types.Part(text=self.cfg.system_prompt)]
+            ),
+            "speech_config": types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                        voice_name=self.cfg.gemini_voice
+                    )
+                )
+            ),
+            "input_audio_transcription": types.AudioTranscriptionConfig(
+                custom_vocabulary=[
+                    "Xiaozhi",
+                    "Ủn Ỉn",
+                    "Piggy",
+                    "vẫy đuôi",
+                    "lắc mông",
+                    "ủi đất",
+                    "bắt tay",
+                    "nhún nhảy",
+                ]
+            ),
+            "output_audio_transcription": types.AudioTranscriptionConfig(),
+            "context_window_compression": types.ContextWindowCompressionConfig(
+                sliding_window=types.SlidingWindow()
+            ),
+            "session_resumption": types.SessionResumptionConfig(handle=resume_handle),
+            "tools": self.mcp.build_gemini_tools(enable_google_search=self.cfg.enable_google_search),
+        }
+
+        # Theo chuẩn Gemini 3.8 Live: chỉ bật thinking_config trên bản extended-thinking
+        if "extended-thinking" in self.cfg.gemini_model:
+            kwargs["thinking_config"] = types.ThinkingConfig(
+                thinking_level=self.cfg.thinking_level
+            )
+
+        return types.LiveConnectConfig(**kwargs)
+
+    async def _gemini_uplink_loop(self, live_session: Any) -> None:
+        while not self._closed:
+            kind, payload = await self._in_events.get()
+            if kind == "close":
+                break
+            if kind == "audio":
+                # Không đẩy lại tiếng loa vọng vào mic khi ESP32 đang phát TTS
+                if not self._tts_active:
+                    await live_session.send_realtime_input(
+                        audio=types.Blob(
+                            data=payload,
+                            mime_type=f"audio/pcm;rate={self._client_input_rate}",
+                        )
+                    )
+            elif kind == "audio_end":
+                if not self._tts_active:
+                    await live_session.send_realtime_input(audio_stream_end=True)
+            elif kind == "text":
+                await live_session.send_realtime_input(text=str(payload))
+
+    async def _dispatch_tool_calls(self, live_session: Any, tool_call: Any) -> None:
+        calls = getattr(tool_call, "function_calls", None) or []
+        if not calls:
+            return
+
+        self._pending_tool_calls += len(calls)
+        responses: list[types.FunctionResponse] = []
+        try:
+            for call in calls:
+                fn_name = call.name
+                args = dict(call.args) if call.args else {}
+                logger.info("[%s] Gemini gọi Tool: %s(%s)", self.device_id, fn_name, args)
+
+                if fn_name == "set_piggy_emotion":
+                    emo = str(args.get("emotion", "happy")).lower()
+                    if emo not in VALID_EMOTIONS:
+                        emo = "happy"
+                    self.last_emotion = emo
+                    self._explicit_emotion_this_turn = True
+                    await self.send_ws_json(
+                        {"session_id": self.session_id, "type": "llm", "emotion": emo}
+                    )
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call.id,
+                            name=fn_name,
+                            response={"result": f"emotion set to {emo}"},
+                        )
+                    )
+                else:
+                    res = await self.mcp.call_device_tool(fn_name, args)
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call.id,
+                            name=fn_name,
+                            response=res,
+                        )
+                    )
+
+            await live_session.send_tool_response(function_responses=responses)
+        finally:
+            self._pending_tool_calls = max(0, self._pending_tool_calls - len(calls))
+
+    async def _gemini_downlink_loop(self, live_session: Any) -> None:
+        is_extended_thinking = "extended-thinking" in self.cfg.gemini_model
+
+        while not self._closed:
+            async for message in live_session.receive():
+                if self._closed:
+                    break
+
+                # 1. Cập nhật Session Resumption Handle để giữ trí nhớ xuyên các lần thức/ngủ
+                if getattr(message, "session_resumption_update", None):
+                    upd = message.session_resumption_update
+                    if upd.resumable and upd.new_handle:
+                        SESSION_RESUMPTION_STORE[self.device_id] = (upd.new_handle, time.time())
+
+                # 2. Thực thi bất đồng bộ các lệnh điều khiển phần cứng MCP (4 chân, đuôi, màn hình)
+                if getattr(message, "tool_call", None):
+                    asyncio.create_task(self._dispatch_tool_calls(live_session, message.tool_call))
+
+                content = getattr(message, "server_content", None)
+                if content:
+                    # Xử lý ngắt lời tự động từ phía Gemini VAD
+                    if getattr(content, "interrupted", False) is True:
+                        self._clear_downlink_audio()
+                        if self._tts_active:
+                            self._tts_active = False
+                            await self.send_ws_json(
+                                {"session_id": self.session_id, "type": "tts", "state": "stop"}
+                            )
+                        continue
+
+                    # Transcript giọng nói của người dùng -> Hiển thị bong bóng STT
+                    if getattr(content, "input_transcription", None):
+                        in_txt = content.input_transcription.text or ""
+                        if in_txt:
+                            self._in_transcript_buf += in_txt
+
+                    # Transcript giọng nói của Gemini -> Phụ đề trực tiếp lên màn tròn 1.28"
+                    if getattr(content, "output_transcription", None):
+                        out_txt = content.output_transcription.text or ""
+                        if out_txt:
+                            if self._in_transcript_buf.strip():
+                                user_said = self._in_transcript_buf.strip()
+                                self._in_transcript_buf = ""
+                                logger.info("[%s] Chủ nhân: %s", self.device_id, user_said)
+                                await self.send_ws_json(
+                                    {"session_id": self.session_id, "type": "stt", "text": user_said}
+                                )
+
+                            self._out_transcript_buf += out_txt
+                            self.last_transcript = self._out_transcript_buf.strip()
+
+                            if not self._explicit_emotion_this_turn:
+                                guessed = infer_emotion_from_text(self._out_transcript_buf)
+                                if guessed and guessed != self.last_emotion:
+                                    self.last_emotion = guessed
+                                    await self.send_ws_json(
+                                        {
+                                            "session_id": self.session_id,
+                                            "type": "llm",
+                                            "emotion": guessed,
+                                        }
+                                    )
+
+                            parts = _SENTENCE_SPLIT_RE.split(self._out_transcript_buf)
+                            if len(parts) > 1:
+                                for sent in parts[:-1]:
+                                    if sent.strip():
+                                        await self._start_tts_if_needed()
+                                        await self.send_ws_json(
+                                            {
+                                                "session_id": self.session_id,
+                                                "type": "tts",
+                                                "state": "sentence_start",
+                                                "text": sent.strip(),
+                                            }
+                                        )
+                                self._out_transcript_buf = parts[-1]
+
+                    # Xử lý TẤT CẢ các part âm thanh 24kHz trong sự kiện model_turn
+                    if getattr(content, "model_turn", None) and content.model_turn.parts:
+                        for part in content.model_turn.parts:
+                            if getattr(part, "inline_data", None) and part.inline_data.data:
+                                await self._start_tts_if_needed()
+                                if self._audio_format == "pcm16":
+                                    self._pcm_out_buf.extend(part.inline_data.data)
+                                    frame_bytes = self.encoder.frame_bytes  # 2880 bytes = 60ms @ 24kHz
+                                    while len(self._pcm_out_buf) >= frame_bytes:
+                                        chunk = bytes(self._pcm_out_buf[:frame_bytes])
+                                        del self._pcm_out_buf[:frame_bytes]
+                                        await self._out_opus_queue.put(chunk)
+                                else:
+                                    for opus_pkt in self.encoder.feed_pcm(part.inline_data.data):
+                                        await self._out_opus_queue.put(opus_pkt)
+
+                # 3. Kiểm tra kết thúc lượt nói để trả ESP32 về chế độ lắng nghe lượt kế tiếp
+                status = getattr(message, "interaction_status", None)
+                turn_done = bool(content and getattr(content, "turn_complete", False))
+
+                if is_extended_thinking:
+                    if status == "IDLE" and self._pending_tool_calls == 0:
+                        await self._finish_tts_if_needed()
+                else:
+                    if turn_done and self._pending_tool_calls == 0:
+                        await self._finish_tts_if_needed()
+
+    async def run(self) -> None:
+        reader_task = asyncio.create_task(self._ws_reader_loop())
+        pacer_task = asyncio.create_task(self._opus_pacer_loop())
+
+        try:
+            await asyncio.wait_for(self._hello_received.wait(), timeout=10.0)
+
+            if self._device_supports_mcp:
+                await self.mcp.warmup_tools(supports_modern_hint=self._device_supports_modern_mcp)
+            else:
+                self.mcp._load_default_piggy_catalog()
+
+            if not self.cfg.gemini_api_key or self.cfg.gemini_api_key == "your_gemini_api_key_here":
+                logger.error("Chưa cấu hình GEMINI_API_KEY trong file .env!")
+                await self.send_ws_json(
+                    {
+                        "session_id": self.session_id,
+                        "type": "alert",
+                        "status": "Thiếu API Key",
+                        "message": "Hãy điền GEMINI_API_KEY vào file .env trên máy chủ",
+                        "emotion": "sad",
+                    }
+                )
+                await reader_task
+                return
+
+            client = genai.Client(
+                api_key=self.cfg.gemini_api_key,
+                http_options={"api_version": "v1beta"},
+            )
+            live_cfg = self._build_live_config()
+
+            logger.info(
+                "[%s] Đang mở phiên Gemini Live (%s, voice=%s)...",
+                self.device_id,
+                self.cfg.gemini_model,
+                self.cfg.gemini_voice,
+            )
+            async with client.aio.live.connect(
+                model=self.cfg.gemini_model, config=live_cfg
+            ) as live_session:
+                uplink_task = asyncio.create_task(self._gemini_uplink_loop(live_session))
+                downlink_task = asyncio.create_task(self._gemini_downlink_loop(live_session))
+                done, pending = await asyncio.wait(
+                    {reader_task, uplink_task, downlink_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for t in pending:
+                    t.cancel()
+                for t in done:
+                    if t.exception():
+                        logger.warning("Task kết thúc với ngoại lệ: %s", t.exception())
+
+        except asyncio.TimeoutError:
+            logger.warning("[%s] Quá thời gian chờ gói hello từ thiết bị", self.device_id)
+        except Exception as exc:
+            logger.exception("[%s] Lỗi trong phiên Gemini Live: %s", self.device_id, exc)
+        finally:
+            self._closed = True
+            await self._out_opus_queue.put(None)
+            reader_task.cancel()
+            pacer_task.cancel()

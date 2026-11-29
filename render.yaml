@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: piggy-gemini-live-server
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /healthz
+    envVars:
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: WEBSOCKET_AUTH_TOKEN
+        generateValue: true
+      - key: GEMINI_LIVE_MODEL
+        value: gemini-3.8-live
+      - key: GEMINI_VOICE_NAME
+        value: Puck
+      - key: ENABLE_GOOGLE_SEARCH
+        value: "true"
+      - key: ALLOWED_DEVICE_MACS
+        value: ""
