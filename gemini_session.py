@@ -626,7 +626,11 @@ class XiaozhiGeminiBridgeSession:
                         safe_err,
                     )
                     # Nếu lỗi xác thực API Key (400/401/403 API_KEY_INVALID) thì dừng ngay không thử lại
-                    if "API_KEY_INVALID" in safe_err or "API key not valid" in safe_err:
+                    if (
+                        "API_KEY_INVALID" in safe_err
+                        or "API key not valid" in safe_err
+                        or "location is not supported" in safe_err
+                    ):
                         break
                     if connected_ok:
                         # Đã từng vào phiên thoại rồi mới ngắt (ví dụ client đóng WS) -> không mở lại

@@ -3,7 +3,8 @@ services:
     name: piggy-gemini-live-server
     runtime: docker
     plan: free
-    region: singapore
+    # Gemini API chặn IP vùng Singapore của Render ("User location is not supported") -> dùng Oregon (Mỹ)
+    region: oregon
     healthCheckPath: /healthz
     envVars:
       - key: GEMINI_API_KEY
