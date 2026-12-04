@@ -249,8 +249,11 @@ class DeviceMcpBridge:
         self.raw_tools = defaults
         self.gemini_to_mcp = {mcp_name_to_gemini(t["name"]): t["name"] for t in defaults}
 
-    def build_gemini_tools(self, enable_google_search: bool = True) -> list[types.Tool]:
-        """Tạo danh sách công cụ Non-Blocking cho Gemini 3.8 Live (MCP + Cảm xúc mặt lợn + Search)."""
+    def build_gemini_tools(
+        self, enable_google_search: bool = True, non_blocking: bool = True
+    ) -> list[types.Tool]:
+        """Tạo danh sách công cụ cho Gemini Live (MCP + Cảm xúc mặt lợn + Search)."""
+        fn_kwargs: dict[str, Any] = {"behavior": "NON_BLOCKING"} if non_blocking else {}
         declarations: list[types.FunctionDeclaration] = [
             types.FunctionDeclaration(
                 name="set_piggy_emotion",
@@ -258,7 +261,6 @@ class DeviceMcpBridge:
                     "Update the facial expression on the Piggy robot's 1.28-inch circular screen. "
                     f"Choose one of: {', '.join(VALID_EMOTIONS)}."
                 ),
-                behavior="NON_BLOCKING",
                 parameters={
                     "type": "OBJECT",
                     "properties": {
@@ -270,6 +272,7 @@ class DeviceMcpBridge:
                     },
                     "required": ["emotion"],
                 },
+                **fn_kwargs,
             )
         ]
 
@@ -280,8 +283,8 @@ class DeviceMcpBridge:
                 types.FunctionDeclaration(
                     name=g_name,
                     description=tool.get("description", f"Execute device tool {mcp_name}"),
-                    behavior="NON_BLOCKING",
                     parameters=_clean_json_schema(tool.get("inputSchema")),
+                    **fn_kwargs,
                 )
             )
 

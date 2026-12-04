@@ -26,8 +26,16 @@ logger = logging.getLogger("piggy.session")
 # Lưu trữ Session Resumption Handle theo địa chỉ MAC (hiệu lực tới 2 giờ sau khi ngắt kết nối)
 SESSION_RESUMPTION_STORE: dict[str, tuple[str, float]] = {}
 RESUMPTION_TTL_SEC = 7000.0
+LAST_SESSION_ERROR: dict[str, Any] = {"error": "", "model_tried": "", "ts": 0}
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…。！？\n])\s+")
+
+
+def _sanitize_error_msg(err: Exception, secret: str = "") -> str:
+    msg = f"{type(err).__name__}: {err}"
+    if secret and len(secret) > 6:
+        msg = msg.replace(secret, "***")
+    return msg[:260]
 
 
 def infer_emotion_from_text(text: str) -> str | None:
@@ -284,13 +292,41 @@ class XiaozhiGeminiBridgeSession:
             finally:
                 self._out_opus_queue.task_done()
 
-    def _build_live_config(self) -> types.LiveConnectConfig:
+    def _build_live_config(
+        self,
+        model_name: str | None = None,
+        *,
+        use_custom_vocab: bool = True,
+        use_google_search: bool | None = None,
+        non_blocking: bool = True,
+    ) -> types.LiveConnectConfig:
+        target_model = model_name or self.cfg.gemini_model
+        enable_search = (
+            self.cfg.enable_google_search if use_google_search is None else use_google_search
+        )
         # Khôi phục bộ nhớ phiên trước nếu chưa quá 2 giờ
         resume_handle: str | None = None
         cached = SESSION_RESUMPTION_STORE.get(self.device_id)
         if cached and (time.time() - cached[1] < RESUMPTION_TTL_SEC):
             resume_handle = cached[0]
             logger.info("[%s] Khôi phục bộ nhớ hội thoại Gemini Live (Session Resumption)", self.device_id)
+
+        in_asr = (
+            types.AudioTranscriptionConfig(
+                custom_vocabulary=[
+                    "Xiaozhi",
+                    "Ủn Ỉn",
+                    "Piggy",
+                    "vẫy đuôi",
+                    "lắc mông",
+                    "ủi đất",
+                    "bắt tay",
+                    "nhún nhảy",
+                ]
+            )
+            if use_custom_vocab
+            else types.AudioTranscriptionConfig()
+        )
 
         kwargs: dict[str, Any] = {
             "response_modalities": ["AUDIO"],
@@ -304,28 +340,19 @@ class XiaozhiGeminiBridgeSession:
                     )
                 )
             ),
-            "input_audio_transcription": types.AudioTranscriptionConfig(
-                custom_vocabulary=[
-                    "Xiaozhi",
-                    "Ủn Ỉn",
-                    "Piggy",
-                    "vẫy đuôi",
-                    "lắc mông",
-                    "ủi đất",
-                    "bắt tay",
-                    "nhún nhảy",
-                ]
-            ),
+            "input_audio_transcription": in_asr,
             "output_audio_transcription": types.AudioTranscriptionConfig(),
             "context_window_compression": types.ContextWindowCompressionConfig(
                 sliding_window=types.SlidingWindow()
             ),
             "session_resumption": types.SessionResumptionConfig(handle=resume_handle),
-            "tools": self.mcp.build_gemini_tools(enable_google_search=self.cfg.enable_google_search),
+            "tools": self.mcp.build_gemini_tools(
+                enable_google_search=enable_search, non_blocking=non_blocking
+            ),
         }
 
         # Theo chuẩn Gemini 3.8 Live: chỉ bật thinking_config trên bản extended-thinking
-        if "extended-thinking" in self.cfg.gemini_model:
+        if "extended-thinking" in target_model:
             kwargs["thinking_config"] = types.ThinkingConfig(
                 thinking_level=self.cfg.thinking_level
             )
@@ -395,8 +422,8 @@ class XiaozhiGeminiBridgeSession:
         finally:
             self._pending_tool_calls = max(0, self._pending_tool_calls - len(calls))
 
-    async def _gemini_downlink_loop(self, live_session: Any) -> None:
-        is_extended_thinking = "extended-thinking" in self.cfg.gemini_model
+    async def _gemini_downlink_loop(self, live_session: Any, active_model: str = "") -> None:
+        is_extended_thinking = "extended-thinking" in (active_model or self.cfg.gemini_model)
 
         while not self._closed:
             async for message in live_session.receive():
@@ -530,33 +557,105 @@ class XiaozhiGeminiBridgeSession:
                 api_key=self.cfg.gemini_api_key,
                 http_options={"api_version": "v1beta"},
             )
-            live_cfg = self._build_live_config()
 
-            logger.info(
-                "[%s] Đang mở phiên Gemini Live (%s, voice=%s)...",
-                self.device_id,
-                self.cfg.gemini_model,
-                self.cfg.gemini_voice,
-            )
-            async with client.aio.live.connect(
-                model=self.cfg.gemini_model, config=live_cfg
-            ) as live_session:
-                uplink_task = asyncio.create_task(self._gemini_uplink_loop(live_session))
-                downlink_task = asyncio.create_task(self._gemini_downlink_loop(live_session))
-                done, pending = await asyncio.wait(
-                    {reader_task, uplink_task, downlink_task},
-                    return_when=asyncio.FIRST_COMPLETED,
+            # Danh sách phương án thử kết nối thông minh (ưu tiên Gemini 3.8 Live đầy đủ,
+            # tự động hạ cấp nhẹ nếu tài khoản Free Tier giới hạn custom_vocabulary / Google Search / model)
+            primary = self.cfg.gemini_model
+            candidates: list[tuple[str, bool, bool | None, bool]] = [
+                (primary, True, None, "3.1-flash" not in primary),
+                (primary, False, False, "3.1-flash" not in primary),
+            ]
+            for alt_model in (
+                "gemini-3.8-live",
+                "gemini-4-live",
+                "gemini-3.1-flash-live-preview",
+                "gemini-2.5-flash-native-audio-preview-12-2025",
+            ):
+                if alt_model != primary:
+                    candidates.append((alt_model, False, False, "3.1-flash" not in alt_model))
+
+            last_exc: Exception | None = None
+            connected_ok = False
+            for chosen_model, use_vocab, use_search, use_nb in candidates:
+                if self._closed:
+                    break
+                try:
+                    live_cfg = self._build_live_config(
+                        chosen_model,
+                        use_custom_vocab=use_vocab,
+                        use_google_search=use_search,
+                        non_blocking=use_nb,
+                    )
+                    logger.info(
+                        "[%s] Đang mở phiên Gemini Live (%s, voice=%s, vocab=%s, search=%s)...",
+                        self.device_id,
+                        chosen_model,
+                        self.cfg.gemini_voice,
+                        use_vocab,
+                        use_search,
+                    )
+                    async with client.aio.live.connect(
+                        model=chosen_model, config=live_cfg
+                    ) as live_session:
+                        connected_ok = True
+                        LAST_SESSION_ERROR["error"] = ""
+                        LAST_SESSION_ERROR["model_tried"] = chosen_model
+                        LAST_SESSION_ERROR["ts"] = int(time.time())
+
+                        uplink_task = asyncio.create_task(self._gemini_uplink_loop(live_session))
+                        downlink_task = asyncio.create_task(
+                            self._gemini_downlink_loop(live_session, chosen_model)
+                        )
+                        done, pending = await asyncio.wait(
+                            {reader_task, uplink_task, downlink_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for t in pending:
+                            t.cancel()
+                        for t in done:
+                            if not t.cancelled() and t.exception():
+                                raise t.exception()  # type: ignore[misc]
+                        break
+                except Exception as attempt_exc:
+                    last_exc = attempt_exc
+                    safe_err = _sanitize_error_msg(attempt_exc, self.cfg.gemini_api_key)
+                    logger.warning(
+                        "[%s] Kết nối thử %s thất bại (%s) -> thử cấu hình dự phòng...",
+                        self.device_id,
+                        chosen_model,
+                        safe_err,
+                    )
+                    # Nếu lỗi xác thực API Key (400/401/403 API_KEY_INVALID) thì dừng ngay không thử lại
+                    if "API_KEY_INVALID" in safe_err or "API key not valid" in safe_err:
+                        break
+                    if connected_ok:
+                        # Đã từng vào phiên thoại rồi mới ngắt (ví dụ client đóng WS) -> không mở lại
+                        break
+
+            if not connected_ok and last_exc is not None:
+                safe_msg = _sanitize_error_msg(last_exc, self.cfg.gemini_api_key)
+                LAST_SESSION_ERROR["error"] = safe_msg
+                LAST_SESSION_ERROR["model_tried"] = primary
+                LAST_SESSION_ERROR["ts"] = int(time.time())
+                logger.error("[%s] Không thể mở phiên Gemini Live: %s", self.device_id, safe_msg)
+                await self.send_ws_json(
+                    {
+                        "session_id": self.session_id,
+                        "type": "alert",
+                        "status": "Loi Gemini AI",
+                        "message": safe_msg[:80],
+                        "emotion": "sad",
+                    }
                 )
-                for t in pending:
-                    t.cancel()
-                for t in done:
-                    if t.exception():
-                        logger.warning("Task kết thúc với ngoại lệ: %s", t.exception())
+                await asyncio.sleep(0.25)
 
         except asyncio.TimeoutError:
             logger.warning("[%s] Quá thời gian chờ gói hello từ thiết bị", self.device_id)
         except Exception as exc:
-            logger.exception("[%s] Lỗi trong phiên Gemini Live: %s", self.device_id, exc)
+            safe_msg = _sanitize_error_msg(exc, self.cfg.gemini_api_key)
+            LAST_SESSION_ERROR["error"] = safe_msg
+            LAST_SESSION_ERROR["ts"] = int(time.time())
+            logger.exception("[%s] Lỗi trong phiên Gemini Live: %s", self.device_id, safe_msg)
         finally:
             self._closed = True
             await self._out_opus_queue.put(None)

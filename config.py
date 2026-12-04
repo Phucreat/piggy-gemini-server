@@ -23,29 +23,36 @@ QUY TẮC TƯƠNG TÁC & NHẬP VAI:
 3. Trả lời súc tích (thường 1-3 câu khi trò chuyện thông thường) để nhịp hội thoại qua loa robot nhanh và cuốn hút nhất."""
 
 
+def _clean_env(name: str, default: str = "") -> str:
+    val = os.getenv(name, default).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {'"', "'"}:
+        val = val[1:-1].strip()
+    return val
+
+
 @dataclass
 class ServerSettings:
-    gemini_api_key: str = field(default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip())
+    gemini_api_key: str = field(default_factory=lambda: _clean_env("GEMINI_API_KEY", ""))
     gemini_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live").strip()
+        default_factory=lambda: _clean_env("GEMINI_LIVE_MODEL", "gemini-3.8-live")
     )
     gemini_voice: str = field(
-        default_factory=lambda: os.getenv("GEMINI_VOICE_NAME", "Puck").strip()
+        default_factory=lambda: _clean_env("GEMINI_VOICE_NAME", "Puck")
     )
     thinking_level: str = field(
-        default_factory=lambda: os.getenv("GEMINI_THINKING_LEVEL", "low").strip()
+        default_factory=lambda: _clean_env("GEMINI_THINKING_LEVEL", "low")
     )
     enable_google_search: bool = field(
-        default_factory=lambda: os.getenv("ENABLE_GOOGLE_SEARCH", "true").lower()
+        default_factory=lambda: _clean_env("ENABLE_GOOGLE_SEARCH", "true").lower()
         in {"1", "true", "yes", "on"}
     )
-    host: str = field(default_factory=lambda: os.getenv("SERVER_HOST", "0.0.0.0").strip())
+    host: str = field(default_factory=lambda: _clean_env("SERVER_HOST", "0.0.0.0"))
     # Render.com tự động truyền biến môi trường PORT (thường là 10000)
     port: int = field(
-        default_factory=lambda: int(os.getenv("PORT") or os.getenv("SERVER_PORT", "8000"))
+        default_factory=lambda: int(_clean_env("PORT") or _clean_env("SERVER_PORT", "8000"))
     )
     auth_token: str = field(
-        default_factory=lambda: os.getenv("WEBSOCKET_AUTH_TOKEN", "piggy-lan-token").strip()
+        default_factory=lambda: _clean_env("WEBSOCKET_AUTH_TOKEN", "piggy-lan-token")
     )
     # Danh sách MAC cho phép (cách nhau dấu phẩy, để trống = cho phép mọi robot của bạn)
     allowed_macs: set[str] = field(

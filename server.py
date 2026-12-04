@@ -14,7 +14,11 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
 from config import settings
-from gemini_session import SESSION_RESUMPTION_STORE, XiaozhiGeminiBridgeSession
+from gemini_session import (
+    LAST_SESSION_ERROR,
+    SESSION_RESUMPTION_STORE,
+    XiaozhiGeminiBridgeSession,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -217,6 +221,10 @@ async def xiaozhi_websocket_endpoint(websocket: WebSocket) -> None:
     finally:
         if ACTIVE_SESSIONS.get(device_id) is session:
             ACTIVE_SESSIONS.pop(device_id, None)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
         logger.info("Robot ngắt kết nối WebSocket: Device-Id=%s", device_id)
 
 
@@ -245,6 +253,7 @@ async def api_status(request: Request) -> dict[str, Any]:
             for dev_id, sess in ACTIVE_SESSIONS.items()
         ],
         "known_devices_count": len(KNOWN_DEVICES),
+        "last_session": LAST_SESSION_ERROR,
     }
 
 
