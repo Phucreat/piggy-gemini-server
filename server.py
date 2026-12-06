@@ -10,14 +10,16 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from config import settings
 from gemini_session import (
+    LAST_MIC_CLIPS,
     LAST_SESSION_ERROR,
     SESSION_RESUMPTION_STORE,
     XiaozhiGeminiBridgeSession,
+    pcm16_to_wav,
 )
 
 logging.basicConfig(
@@ -247,14 +249,51 @@ async def api_status(request: Request) -> dict[str, Any]:
                 "session_id": sess.session_id,
                 "emotion": sess.last_emotion,
                 "last_transcript": sess.last_transcript,
+                "last_user_text": sess.last_user_text,
+                "mic_peak": sess.mic_peak,
+                "mic_kb": sess.mic_bytes // 1024,
+                "mic_rate_hz": sess.mic_rate_hz,
+                "mic_expected_hz": sess._client_input_rate,
                 "tools": [t["name"] for t in sess.mcp.raw_tools],
                 "has_memory": dev_id in SESSION_RESUMPTION_STORE,
             }
             for dev_id, sess in ACTIVE_SESSIONS.items()
         ],
         "known_devices_count": len(KNOWN_DEVICES),
+        "mic_clips": [
+            {
+                "device_id": dev_id,
+                "ts": clip["ts"],
+                "seconds": round(len(clip["pcm"]) / 2 / clip["rate"], 1),
+                "peak": clip["peak"],
+                "measured_rate_hz": clip["measured_rate_hz"],
+                "expected_rate_hz": clip["rate"],
+            }
+            for dev_id, clip in LAST_MIC_CLIPS.items()
+        ],
         "last_session": LAST_SESSION_ERROR,
     }
+
+
+@app.get("/api/mic.wav")
+async def api_last_mic_clip(token: str = "", device_id: str = "") -> Response:
+    """Tải câu nói gần nhất mà server nhận từ Mic robot (WAV) để nghe kiểm tra Mic có thu đúng không."""
+    if settings.auth_token and token != settings.auth_token:
+        raise HTTPException(status_code=401, detail="Sai WEBSOCKET_AUTH_TOKEN")
+    if not LAST_MIC_CLIPS:
+        raise HTTPException(status_code=404, detail="Chưa có đoạn ghi âm nào từ robot")
+    clip = (
+        LAST_MIC_CLIPS.get(device_id.lower())
+        if device_id
+        else max(LAST_MIC_CLIPS.values(), key=lambda c: c["ts"])
+    )
+    if clip is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
+    return Response(
+        content=pcm16_to_wav(clip["pcm"], clip["rate"]),
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/say")
@@ -309,6 +348,12 @@ button{{background:#ff5c8d;color:#fff;border:none;padding:10px 18px;border-radiu
     <div id="robots">Đang tải...</div>
   </div>
   <div class="card">
+    <h3 style="margin-top:0;color:#ffb3c9">🎙️ Nghe Lại Câu Nói Gần Nhất Mic Robot Thu Được</h3>
+    <div id="clipinfo" style="font-size:13px;color:#ccc;margin-bottom:8px">Chưa có.</div>
+    <button onclick="loadClip()">▶ Nghe lại (cần nhập Auth Token ở ô bên dưới)</button>
+    <audio id="clip" controls style="width:100%;margin-top:8px"></audio>
+  </div>
+  <div class="card">
     <h3 style="margin-top:0;color:#ffb3c9">💬 Nhắn Lệnh Bằng Chữ Từ Xa</h3>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <input id="tok" type="password" style="max-width:170px" placeholder="Auth Token">
@@ -324,6 +369,10 @@ async function refresh(){{
     `<span class="badge ${{d.api_key_configured?'ok':'warn'}}">${{d.api_key_configured?'✅ Đã nạp GEMINI_API_KEY':'⚠️ Chưa cấu hình GEMINI_API_KEY'}}</span>`+
     `<span class="badge ok">Model: ${{d.model}}</span><span class="badge ok">Voice: ${{d.voice}}</span>`+
     `<span class="badge ok">🔒 Token Auth: ${{d.auth_protected?'Bật':'Tắt'}}</span>`;
+  const ci=document.getElementById('clipinfo');
+  if(d.mic_clips&&d.mic_clips.length){{
+    ci.innerHTML=d.mic_clips.map(c=>`${{c.device_id}}: ${{c.seconds}}s lúc ${{new Date(c.ts*1000).toLocaleTimeString()}} | đỉnh ${{c.peak}}/32767 | tốc độ ${{c.measured_rate_hz||'?'}}/${{c.expected_rate_hz}} Hz`).join('<br>');
+  }}
   const box=document.getElementById('robots');
   if(!d.active_robots.length){{
     box.innerHTML='<p style="color:#aaa">Hiện chưa có phiên thoại mở (Mang robot đi bất cứ đâu có Wi-Fi và gọi Wake Word / chạm đầu để kết nối).</p>';
@@ -331,9 +380,18 @@ async function refresh(){{
     box.innerHTML=d.active_robots.map(b=>`<div style="padding:10px;background:#291f35;border-radius:10px;margin-bottom:8px">
       <b>MAC:</b> ${{b.device_id}} | <b>Cảm xúc:</b> ${{b.emotion}} | <b>Trí nhớ 2h:</b> ${{b.has_memory?'Đã lưu':'Mới'}}<br>
       <b>Công cụ MCP (${{b.tools.length}}):</b> <small>${{b.tools.join(', ')}}</small><br>
+      <b>Mic:</b> đã nhận ${{b.mic_kb}} KB | đỉnh âm ${{b.mic_peak}} / 32767 ${{b.mic_peak<300?'⚠️ quá nhỏ (mic chưa thu)':(b.mic_peak>32000?'⚠️ bị rè/vỡ tiếng':'✅')}}<br>
+      <b>Tốc độ mẫu Mic:</b> ${{b.mic_rate_hz||'?'}} / ${{b.mic_expected_hz}} Hz ${{b.mic_rate_hz&&b.mic_rate_hz<b.mic_expected_hz*0.9?'⚠️ bị rơi mẫu (tiếng bị cắt vụn)':(b.mic_rate_hz?'✅':'')}}<br>
+      ${{b.last_user_text?`<b>Robot nghe được:</b> <i>${{b.last_user_text}}</i><br>`:''}}
       ${{b.last_transcript?`<b>Đang nói:</b> <i>${{b.last_transcript}}</i>`:''}}
     </div>`).join('');
   }}
+}}
+function loadClip(){{
+  const tk=document.getElementById('tok').value;
+  const a=document.getElementById('clip');
+  a.src='/api/mic.wav?token='+encodeURIComponent(tk)+'&t='+Date.now();
+  a.play().catch(()=>alert('Chưa có ghi âm hoặc sai Token'));
 }}
 async function sendPrompt(){{
   const el=document.getElementById('prompt'),tk=document.getElementById('tok');

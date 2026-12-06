@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import array
 import asyncio
+import io
 import json
 import logging
 import re
 import time
 import uuid
+import wave
 from typing import Any
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -27,6 +30,19 @@ logger = logging.getLogger("piggy.session")
 SESSION_RESUMPTION_STORE: dict[str, tuple[str, float]] = {}
 RESUMPTION_TTL_SEC = 7000.0
 LAST_SESSION_ERROR: dict[str, Any] = {"error": "", "model_tried": "", "ts": 0}
+# Đoạn ghi âm câu nói gần nhất mà server nhận từ Mic robot (để nghe lại kiểm tra Mic qua /api/mic.wav)
+LAST_MIC_CLIPS: dict[str, dict[str, Any]] = {}
+MAX_CLIP_SEC = 20
+
+
+def pcm16_to_wav(pcm: bytes, rate: int) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?…。！？\n])\s+")
 
@@ -106,6 +122,47 @@ class XiaozhiGeminiBridgeSession:
         self._pending_tool_calls = 0
         self.last_emotion = "neutral"
         self.last_transcript = ""
+        self.last_user_text = ""
+        self.mic_peak = 0
+        self.mic_bytes = 0
+        self.mic_rate_hz = 0  # Tốc độ mẫu thực tế đo được (chuẩn = 24000 với bản Arduino); thấp hơn => rơi mẫu
+        self._utt_buf = bytearray()
+        self._utt_t0 = 0.0
+        self._utt_t_last = 0.0
+
+    def _track_mic(self, pcm_in: bytes) -> None:
+        """Thống kê mic + lưu lại câu nói để nghe kiểm tra (không gửi đi đâu ngoài Gemini)."""
+        if len(pcm_in) < 2:
+            return
+        self.mic_bytes += len(pcm_in)
+        arr = array.array("h", pcm_in[: len(pcm_in) // 2 * 2])
+        self.mic_peak = max(abs(min(arr)), abs(max(arr)))
+        if self._tts_active:
+            return
+        now = time.monotonic()
+        if not self._utt_buf:
+            self._utt_t0 = now
+        self._utt_t_last = now
+        if len(self._utt_buf) < MAX_CLIP_SEC * self._client_input_rate * 2:
+            self._utt_buf.extend(pcm_in)
+
+    def _save_mic_clip(self) -> None:
+        if len(self._utt_buf) < self._client_input_rate // 5:  # < ~0.1s thì bỏ qua
+            self._utt_buf.clear()
+            return
+        samples = len(self._utt_buf) // 2
+        elapsed = self._utt_t_last - self._utt_t0
+        if elapsed > 1.0:
+            # Mỗi gói đến đều đặn theo thời gian thực -> samples/elapsed ~= tốc độ mẫu thật của mic
+            self.mic_rate_hz = int(samples / elapsed)
+        LAST_MIC_CLIPS[self.device_id] = {
+            "pcm": bytes(self._utt_buf),
+            "rate": self._client_input_rate,
+            "ts": int(time.time()),
+            "measured_rate_hz": self.mic_rate_hz,
+            "peak": max(abs(v) for v in array.array("h", bytes(self._utt_buf))),
+        }
+        self._utt_buf.clear()
 
     async def send_ws_json(self, data: dict[str, Any]) -> None:
         if self._closed:
@@ -139,6 +196,7 @@ class XiaozhiGeminiBridgeSession:
 
     async def _start_tts_if_needed(self) -> None:
         if not self._tts_active:
+            self._save_mic_clip()
             self._tts_active = True
             await self.send_ws_json(
                 {"session_id": self.session_id, "type": "tts", "state": "start"}
@@ -192,6 +250,7 @@ class XiaozhiGeminiBridgeSession:
                     else:
                         opus_pkt = unpack_xiaozhi_audio(msg["bytes"], self.proto_version)
                         pcm_in = self.decoder.decode(opus_pkt)
+                    self._track_mic(pcm_in)
                     if pcm_in and not self._in_events.full():
                         await self._in_events.put(("audio", pcm_in))
         except WebSocketDisconnect:
@@ -253,6 +312,7 @@ class XiaozhiGeminiBridgeSession:
                     tail_pcm = self.decoder.flush()
                     if tail_pcm and not self._in_events.full():
                         await self._in_events.put(("audio", tail_pcm))
+                self._save_mic_clip()
                 # Hybrid VAD: báo ngay cho Gemini Live biết người dùng đã dứt câu
                 await self._in_events.put(("audio_end", None))
             elif state == "detect":
@@ -313,6 +373,7 @@ class XiaozhiGeminiBridgeSession:
 
         in_asr = (
             types.AudioTranscriptionConfig(
+                language_codes=["vi-VN"],
                 custom_vocabulary=[
                     "Xiaozhi",
                     "Ủn Ỉn",
@@ -334,6 +395,8 @@ class XiaozhiGeminiBridgeSession:
                 parts=[types.Part(text=self.cfg.system_prompt)]
             ),
             "speech_config": types.SpeechConfig(
+                # Khoá giọng đọc tiếng Việt (tránh model tự đoán sang Pháp/Tây Ban Nha khi tiếng mic kém)
+                language_code="vi-VN",
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
                         voice_name=self.cfg.gemini_voice
@@ -466,6 +529,7 @@ class XiaozhiGeminiBridgeSession:
                                 user_said = self._in_transcript_buf.strip()
                                 self._in_transcript_buf = ""
                                 logger.info("[%s] Chủ nhân: %s", self.device_id, user_said)
+                                self.last_user_text = user_said
                                 await self.send_ws_json(
                                     {"session_id": self.session_id, "type": "stt", "text": user_said}
                                 )
@@ -576,8 +640,12 @@ class XiaozhiGeminiBridgeSession:
 
             last_exc: Exception | None = None
             connected_ok = False
-            for chosen_model, use_vocab, use_search, use_nb in candidates:
-                if self._closed:
+            handle_retry_done = False
+            idx = 0
+            while idx < len(candidates):
+                chosen_model, use_vocab, use_search, use_nb = candidates[idx]
+                idx += 1
+                if self._closed or reader_task.done():
                     break
                 try:
                     live_cfg = self._build_live_config(
@@ -611,7 +679,8 @@ class XiaozhiGeminiBridgeSession:
                             return_when=asyncio.FIRST_COMPLETED,
                         )
                         for t in pending:
-                            t.cancel()
+                            if t is not reader_task:
+                                t.cancel()
                         for t in done:
                             if not t.cancelled() and t.exception():
                                 raise t.exception()  # type: ignore[misc]
@@ -625,6 +694,16 @@ class XiaozhiGeminiBridgeSession:
                         chosen_model,
                         safe_err,
                     )
+                    # Handle trí nhớ cũ đã hết hạn -> xoá đi để lần thử kế tiếp mở phiên mới sạch
+                    if "session handle" in safe_err.lower() or "resumption" in safe_err.lower():
+                        SESSION_RESUMPTION_STORE.pop(self.device_id, None)
+                        logger.info("[%s] Xoá Session Resumption Handle hết hạn", self.device_id)
+                        if not handle_retry_done:
+                            # Thử lại đúng cấu hình đó một lần nữa, lần này không kèm handle cũ
+                            handle_retry_done = True
+                            connected_ok = False
+                            idx -= 1
+                            continue
                     # Nếu lỗi xác thực API Key (400/401/403 API_KEY_INVALID) thì dừng ngay không thử lại
                     if (
                         "API_KEY_INVALID" in safe_err
