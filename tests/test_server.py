@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
 import math
+from pathlib import Path
 import struct
+import tempfile
 import unittest
 
 from fastapi.testclient import TestClient
@@ -13,8 +17,15 @@ from audio_codec import (
     pack_xiaozhi_audio,
     unpack_xiaozhi_audio,
 )
+from gemini_session import pcm16_to_wav
 from mcp_bridge import DeviceMcpBridge, mcp_name_to_gemini
+from persona_engine import CompanionProfileStore, compute_esoteric_profile
 from server import app
+from voice_and_music import (
+    create_gemini_replicated_voice,
+    normalize_audio_to_wav24k_b64,
+    resolve_music_query,
+)
 
 
 class PiggyGeminiServerTests(unittest.TestCase):
@@ -95,8 +106,90 @@ class PiggyGeminiServerTests(unittest.TestCase):
         fn_decls = tools[0].function_declarations
         fn_names = [f.name for f in fn_decls]
         self.assertIn("set_piggy_emotion", fn_names)
+        self.assertIn("save_user_memory", fn_names)
+        self.assertIn("play_music", fn_names)
+        self.assertIn("stop_music", fn_names)
         self.assertIn(mcp_name_to_gemini("self.piggy.action"), fn_names)
         self.assertIn(mcp_name_to_gemini("self.piggy.tail"), fn_names)
+
+    def test_esoteric_numerology_bazi_and_companion_memory(self) -> None:
+        eso = compute_esoteric_profile(
+            full_name="Nguyễn Ngọc Minh Anh",
+            birth_date_str="2000-01-01",
+            birth_hour=12,
+            tu_vi_notes="Mệnh Thái Âm",
+        )
+        # 2000-01-01 -> 2 + 1 + 1 = Life Path 4; Dương lịch 2000-01-01 là ngày Mậu Ngọ (Nhật Chủ Mậu Thổ)
+        self.assertEqual(eso["life_path"]["number"], 4)
+        self.assertIn("Mậu Ngọ", eso["bazi"]["pillars"]["day"])
+        self.assertIn("Mậu Thổ", eso["bazi"]["day_master"])
+        self.assertIn("name_numerology", eso)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CompanionProfileStore(Path(tmp) / "store.json")
+            store.update_profile(
+                {
+                    "robot_name": "Mây",
+                    "owner_name": "Phú",
+                    "bot_pronoun": "em",
+                    "user_pronoun": "anh",
+                    "persona_source": {
+                        "full_name_ref": "Nguyễn Ngọc Minh Anh",
+                        "birth_date": "2000-01-01",
+                        "birth_hour": 12,
+                    },
+                }
+            )
+            store.add_memory("tam_su", "Anh Phú thích nghe nhạc acoustic lúc trời mưa", "am_ap")
+            prompt = store.build_system_prompt()
+            self.assertIn('"Mây"', prompt)
+            self.assertIn("Mậu Thổ", prompt)
+            self.assertIn("acoustic lúc trời mưa", prompt)
+
+    def test_portal_login_auth_and_persona_api(self) -> None:
+        client = TestClient(app)
+        # Chưa đăng nhập -> trang chủ chuyển hướng sang /login, API trả 401
+        r_home = client.get("/", follow_redirects=False)
+        self.assertEqual(r_home.status_code, 303)
+        self.assertEqual(r_home.headers["location"], "/login")
+        self.assertEqual(client.get("/api/persona").status_code, 401)
+
+        # Đăng nhập đúng mật khẩu mặc định (piggy-lan-token trong môi trường test)
+        r_login = client.post(
+            "/login",
+            data={"username": "admin", "password": "piggy-lan-token"},
+            follow_redirects=False,
+        )
+        self.assertEqual(r_login.status_code, 303)
+        self.assertIn("piggy_admin_session", r_login.cookies)
+
+        # Sau khi có session cookie -> truy cập Dashboard & API thành công
+        self.assertEqual(client.get("/").status_code, 200)
+        r_pers = client.get("/api/persona")
+        self.assertEqual(r_pers.status_code, 200)
+        self.assertIn("robot_name", r_pers.json())
+
+    def test_voice_consent_guard_and_radio_resolver(self) -> None:
+        tone_pcm = b"\x00\x10" * 2400  # 0.1s @ 24kHz
+        wav_bytes = pcm16_to_wav(tone_pcm, 24000)
+        b64_norm = normalize_audio_to_wav24k_b64(wav_bytes)
+        self.assertTrue(len(base64.b64decode(b64_norm)) > 44)
+
+        async def _check() -> None:
+            # Bắt buộc từ chối nhân bản giọng nếu chưa xác nhận đồng thuận pháp lý
+            with self.assertRaises(ValueError):
+                await create_gemini_replicated_voice(
+                    api_key="dummy",
+                    display_name="Test",
+                    source_audio_bytes=wav_bytes,
+                    consent_audio_bytes=wav_bytes,
+                    consent_confirmed=False,
+                )
+            radio = await resolve_music_query("radio:lofi")
+            self.assertEqual(radio["source"], "radio")
+            self.assertTrue(radio["stream_url"].startswith("https://"))
+
+        asyncio.run(_check())
 
     def test_websocket_hello_and_modern_mcp_discovery(self) -> None:
         client = TestClient(app)

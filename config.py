@@ -55,6 +55,16 @@ class ServerSettings:
     auth_token: str = field(
         default_factory=lambda: _clean_env("WEBSOCKET_AUTH_TOKEN", "piggy-lan-token")
     )
+    admin_username: str = field(
+        default_factory=lambda: _clean_env("ADMIN_USERNAME", "admin")
+    )
+    admin_password: str = field(
+        default_factory=lambda: _clean_env("ADMIN_PASSWORD", "")
+        or _clean_env("WEBSOCKET_AUTH_TOKEN", "piggy-lan-token")
+    )
+    data_dir: Path = field(
+        default_factory=lambda: Path(_clean_env("PIGGY_DATA_DIR", str(_PROJECT_DIR / "data")))
+    )
     # Danh sách MAC cho phép (cách nhau dấu phẩy, để trống = cho phép mọi robot của bạn)
     allowed_macs: set[str] = field(
         default_factory=lambda: {

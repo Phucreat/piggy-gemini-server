@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 import wave
@@ -23,6 +24,12 @@ from audio_codec import (
 )
 from config import ServerSettings
 from mcp_bridge import VALID_EMOTIONS, DeviceMcpBridge
+from persona_engine import CompanionProfileStore
+from voice_and_music import (
+    iter_stream_pcm24k_chunks,
+    resolve_music_query,
+    synthesize_custom_voice_pcm24k,
+)
 
 logger = logging.getLogger("piggy.session")
 
@@ -86,12 +93,14 @@ class XiaozhiGeminiBridgeSession:
         device_id: str,
         client_id: str,
         proto_version: int,
+        profile_store: CompanionProfileStore | None = None,
     ) -> None:
         self.ws = websocket
         self.cfg = cfg
         self.device_id = device_id
         self.client_id = client_id
         self.proto_version = proto_version
+        self.profile_store = profile_store
         self.session_id = f"piggy-{uuid.uuid4().hex[:10]}"
 
         self._ws_send_lock = asyncio.Lock()
@@ -129,6 +138,12 @@ class XiaozhiGeminiBridgeSession:
         self._utt_buf = bytearray()
         self._utt_t0 = 0.0
         self._utt_t_last = 0.0
+
+        # Trạng thái phát nhạc YouTube / Radio & Hybrid Custom Voice TTS
+        self.now_playing_title: str = ""
+        self._music_cancel: threading.Event | None = None
+        self._music_task: asyncio.Task[Any] | None = None
+        self._fallback_native_pcm = bytearray()
 
     def _track_mic(self, pcm_in: bytes) -> None:
         """Thống kê mic + lưu lại câu nói để nghe kiểm tra (không gửi đi đâu ngoài Gemini)."""
@@ -182,11 +197,148 @@ class XiaozhiGeminiBridgeSession:
 
     async def inject_text_prompt(self, text: str) -> None:
         """Cho phép gửi văn bản trực tiếp từ Dashboard máy tính để Lợn Con nói/biểu diễn."""
+        await self.stop_music(notify_device=False)
         await self._in_events.put(("text", text))
+
+    def _get_voice_profile(self) -> dict[str, Any]:
+        if self.profile_store is None:
+            return {"engine": "live_native", "live_voice_name": self.cfg.gemini_voice}
+        return self.profile_store.get_state().get("voice_profile", {})
+
+    def _using_hybrid_tts(self) -> bool:
+        vp = self._get_voice_profile()
+        eng = str(vp.get("engine", "live_native"))
+        if eng == "external_clone_tts":
+            return bool(str(vp.get("external_tts_url", "")).strip())
+        if eng == "gemini_custom_tts":
+            return bool(str(vp.get("gemini_custom_voice_id", "")).strip())
+        return False
+
+    async def _enqueue_pcm24k(self, pcm24k: bytes) -> None:
+        if not pcm24k:
+            return
+        await self._start_tts_if_needed()
+        if self._audio_format == "pcm16":
+            self._pcm_out_buf.extend(pcm24k)
+            frame_bytes = self.encoder.frame_bytes  # 2880 bytes = 60ms @ 24kHz
+            while len(self._pcm_out_buf) >= frame_bytes:
+                chunk = bytes(self._pcm_out_buf[:frame_bytes])
+                del self._pcm_out_buf[:frame_bytes]
+                await self._out_opus_queue.put(chunk)
+        else:
+            for opus_pkt in self.encoder.feed_pcm(pcm24k):
+                await self._out_opus_queue.put(opus_pkt)
+
+    async def _speak_hybrid_sentence(self, sentence: str) -> None:
+        clean = sentence.strip()
+        if not clean:
+            return
+        vp = self._get_voice_profile()
+        try:
+            pcm = await synthesize_custom_voice_pcm24k(self.cfg.gemini_api_key, clean, vp)
+            if pcm:
+                self._fallback_native_pcm.clear()
+                await self._enqueue_pcm24k(pcm)
+                return
+        except Exception as exc:
+            logger.warning("[%s] Hybrid Custom TTS lỗi (%s) -> dùng giọng Live dự phòng", self.device_id, exc)
+
+        if self._fallback_native_pcm:
+            fb = bytes(self._fallback_native_pcm)
+            self._fallback_native_pcm.clear()
+            await self._enqueue_pcm24k(fb)
+
+    async def stop_music(self, notify_device: bool = True) -> None:
+        was_playing = bool(self.now_playing_title) or (
+            self._music_task is not None and not self._music_task.done()
+        )
+        if self._music_cancel is not None:
+            self._music_cancel.set()
+        if self._music_task is not None and not self._music_task.done():
+            self._music_task.cancel()
+            try:
+                await self._music_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._music_task = None
+        self._music_cancel = None
+        self.now_playing_title = ""
+        if was_playing:
+            self._clear_downlink_audio()
+            if notify_device and self._tts_active:
+                self._tts_active = False
+                await self.send_ws_json(
+                    {"session_id": self.session_id, "type": "tts", "state": "stop"}
+                )
+
+    async def start_music(self, query: str, wait_for_intro: bool = False) -> dict[str, Any]:
+        """Tìm và phát nhạc YouTube / Radio trực tiếp ra loa robot ở chuẩn 24kHz."""
+        await self.stop_music(notify_device=False)
+        info = await resolve_music_query(query)
+        cancel_ev = threading.Event()
+        self._music_cancel = cancel_ev
+        title = info["title"]
+        self.now_playing_title = title
+
+        async def _runner() -> None:
+            try:
+                if wait_for_intro:
+                    # Chờ AI nói xong câu giới thiệu ngắn trước khi đổ nhạc vào hàng đợi loa
+                    t0 = time.monotonic()
+                    while (self._tts_active or not self._out_opus_queue.empty()) and (
+                        time.monotonic() - t0 < 9.0
+                    ):
+                        if cancel_ev.is_set() or self._closed:
+                            return
+                        await asyncio.sleep(0.12)
+                    await asyncio.sleep(0.15)
+
+                if cancel_ev.is_set() or self._closed:
+                    return
+
+                await self.send_ws_json(
+                    {"session_id": self.session_id, "type": "llm", "emotion": "happy"}
+                )
+                # Vẫy đuôi nhịp nhàng đón nhạc
+                if "self__piggy__tail" in self.mcp.gemini_to_mcp:
+                    asyncio.create_task(
+                        self.mcp.call_device_tool("self__piggy__tail", {"mode": "wag", "cycles": 5})
+                    )
+
+                await self._start_tts_if_needed()
+                await self.send_ws_json(
+                    {
+                        "session_id": self.session_id,
+                        "type": "tts",
+                        "state": "sentence_start",
+                        "text": f"🎵 {title[:42]}",
+                    }
+                )
+                async for pcm_chunk in iter_stream_pcm24k_chunks(
+                    info["stream_url"], info.get("headers"), cancel_ev
+                ):
+                    if cancel_ev.is_set() or self._closed:
+                        break
+                    await self._enqueue_pcm24k(pcm_chunk)
+
+                if not cancel_ev.is_set() and not self._closed:
+                    await self._finish_tts_if_needed()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                logger.warning("[%s] Lỗi khi phát nhạc '%s': %s", self.device_id, title, exc)
+            finally:
+                cancel_ev.set()
+                if self.now_playing_title == title:
+                    self.now_playing_title = ""
+
+        self._music_task = asyncio.create_task(_runner())
+        return info
 
     def _clear_downlink_audio(self) -> None:
         self.encoder.reset()
         self._pcm_out_buf.clear()
+        self._fallback_native_pcm.clear()
         while not self._out_opus_queue.empty():
             try:
                 self._out_opus_queue.get_nowait()
@@ -205,6 +357,21 @@ class XiaozhiGeminiBridgeSession:
             await asyncio.sleep(0.035)
 
     async def _finish_tts_if_needed(self) -> None:
+        if self._out_transcript_buf.strip():
+            rem_sent = self._out_transcript_buf.strip()
+            self._out_transcript_buf = ""
+            if self._using_hybrid_tts():
+                await self._speak_hybrid_sentence(rem_sent)
+            await self.send_ws_json(
+                {
+                    "session_id": self.session_id,
+                    "type": "tts",
+                    "state": "sentence_start",
+                    "text": rem_sent,
+                }
+            )
+        self._fallback_native_pcm.clear()
+
         if self._audio_format == "opus":
             # Đẩy nốt phần đuôi PCM lẻ (<60ms) cuối câu
             for tail_pkt in self.encoder.flush_tail():
@@ -212,17 +379,6 @@ class XiaozhiGeminiBridgeSession:
         elif self._pcm_out_buf:
             await self._out_opus_queue.put(bytes(self._pcm_out_buf))
             self._pcm_out_buf.clear()
-
-        if self._out_transcript_buf.strip():
-            await self.send_ws_json(
-                {
-                    "session_id": self.session_id,
-                    "type": "tts",
-                    "state": "sentence_start",
-                    "text": self._out_transcript_buf.strip(),
-                }
-            )
-            self._out_transcript_buf = ""
 
         # Chờ phát hết các gói Opus trong hàng đợi trước khi báo tts:stop cho ESP32
         await self._out_opus_queue.join()
@@ -321,6 +477,7 @@ class XiaozhiGeminiBridgeSession:
 
         elif msg_type == "abort":
             logger.info("[%s] Người dùng ngắt lời (abort): %s", self.device_id, data.get("reason"))
+            await self.stop_music(notify_device=False)
             self._clear_downlink_audio()
             if self._tts_active:
                 self._tts_active = False
@@ -371,19 +528,36 @@ class XiaozhiGeminiBridgeSession:
             resume_handle = cached[0]
             logger.info("[%s] Khôi phục bộ nhớ hội thoại Gemini Live (Session Resumption)", self.device_id)
 
+        vocab_terms = [
+            "Xiaozhi",
+            "Ủn Ỉn",
+            "Piggy",
+            "vẫy đuôi",
+            "lắc mông",
+            "ủi đất",
+            "bắt tay",
+            "nhún nhảy",
+            "mở nhạc",
+            "YouTube",
+        ]
+        if self.profile_store is not None:
+            st_cur = self.profile_store.get_state()
+            r_name = str(st_cur.get("robot_name", "")).strip()
+            if r_name and r_name not in vocab_terms:
+                vocab_terms.insert(0, r_name)
+            dynamic_prompt = self.profile_store.build_system_prompt(self.cfg.system_prompt)
+            live_voice = (
+                str(st_cur.get("voice_profile", {}).get("live_voice_name", "")).strip()
+                or self.cfg.gemini_voice
+            )
+        else:
+            dynamic_prompt = self.cfg.system_prompt
+            live_voice = self.cfg.gemini_voice
+
         in_asr = (
             types.AudioTranscriptionConfig(
                 language_codes=["vi-VN"],
-                custom_vocabulary=[
-                    "Xiaozhi",
-                    "Ủn Ỉn",
-                    "Piggy",
-                    "vẫy đuôi",
-                    "lắc mông",
-                    "ủi đất",
-                    "bắt tay",
-                    "nhún nhảy",
-                ]
+                custom_vocabulary=vocab_terms,
             )
             if use_custom_vocab
             else types.AudioTranscriptionConfig()
@@ -392,14 +566,14 @@ class XiaozhiGeminiBridgeSession:
         kwargs: dict[str, Any] = {
             "response_modalities": ["AUDIO"],
             "system_instruction": types.Content(
-                parts=[types.Part(text=self.cfg.system_prompt)]
+                parts=[types.Part(text=dynamic_prompt)]
             ),
             "speech_config": types.SpeechConfig(
                 # Khoá giọng đọc tiếng Việt (tránh model tự đoán sang Pháp/Tây Ban Nha khi tiếng mic kém)
                 language_code="vi-VN",
                 voice_config=types.VoiceConfig(
                     prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                        voice_name=self.cfg.gemini_voice
+                        voice_name=live_voice
                     )
                 )
             ),
@@ -471,6 +645,48 @@ class XiaozhiGeminiBridgeSession:
                             response={"result": f"emotion set to {emo}"},
                         )
                     )
+                elif fn_name == "save_user_memory":
+                    saved_mem: dict[str, Any] = {}
+                    if self.profile_store is not None:
+                        saved_mem = self.profile_store.add_memory(
+                            category=str(args.get("category", "tam_su")),
+                            content=str(args.get("content", "")),
+                            mood=str(args.get("mood", "")),
+                        )
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call.id,
+                            name=fn_name,
+                            response={"result": "memory_saved", "item": saved_mem},
+                        )
+                    )
+                elif fn_name == "play_music":
+                    q = str(args.get("query", "radio:lofi")).strip()
+                    try:
+                        track = await self.start_music(q, wait_for_intro=True)
+                        res_obj = {
+                            "result": "playing",
+                            "title": track.get("title", q),
+                            "source": track.get("source", ""),
+                        }
+                    except Exception as m_exc:
+                        res_obj = {"error": str(m_exc)}
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call.id,
+                            name=fn_name,
+                            response=res_obj,
+                        )
+                    )
+                elif fn_name == "stop_music":
+                    await self.stop_music(notify_device=True)
+                    responses.append(
+                        types.FunctionResponse(
+                            id=call.id,
+                            name=fn_name,
+                            response={"result": "music_stopped"},
+                        )
+                    )
                 else:
                     res = await self.mcp.call_device_tool(fn_name, args)
                     responses.append(
@@ -507,6 +723,7 @@ class XiaozhiGeminiBridgeSession:
                 if content:
                     # Xử lý ngắt lời tự động từ phía Gemini VAD
                     if getattr(content, "interrupted", False) is True:
+                        await self.stop_music(notify_device=False)
                         self._clear_downlink_audio()
                         if self._tts_active:
                             self._tts_active = False
@@ -551,8 +768,11 @@ class XiaozhiGeminiBridgeSession:
 
                             parts = _SENTENCE_SPLIT_RE.split(self._out_transcript_buf)
                             if len(parts) > 1:
+                                hybrid_mode = self._using_hybrid_tts()
                                 for sent in parts[:-1]:
                                     if sent.strip():
+                                        if hybrid_mode:
+                                            await self._speak_hybrid_sentence(sent.strip())
                                         await self._start_tts_if_needed()
                                         await self.send_ws_json(
                                             {
@@ -566,19 +786,15 @@ class XiaozhiGeminiBridgeSession:
 
                     # Xử lý TẤT CẢ các part âm thanh 24kHz trong sự kiện model_turn
                     if getattr(content, "model_turn", None) and content.model_turn.parts:
+                        hybrid_mode = self._using_hybrid_tts()
                         for part in content.model_turn.parts:
                             if getattr(part, "inline_data", None) and part.inline_data.data:
-                                await self._start_tts_if_needed()
-                                if self._audio_format == "pcm16":
-                                    self._pcm_out_buf.extend(part.inline_data.data)
-                                    frame_bytes = self.encoder.frame_bytes  # 2880 bytes = 60ms @ 24kHz
-                                    while len(self._pcm_out_buf) >= frame_bytes:
-                                        chunk = bytes(self._pcm_out_buf[:frame_bytes])
-                                        del self._pcm_out_buf[:frame_bytes]
-                                        await self._out_opus_queue.put(chunk)
+                                if hybrid_mode:
+                                    # Giữ đệm giọng gốc dự phòng nếu Custom TTS Server ngoài tạm ngắt kết nối
+                                    if len(self._fallback_native_pcm) < 24000 * 2 * 15:
+                                        self._fallback_native_pcm.extend(part.inline_data.data)
                                 else:
-                                    for opus_pkt in self.encoder.feed_pcm(part.inline_data.data):
-                                        await self._out_opus_queue.put(opus_pkt)
+                                    await self._enqueue_pcm24k(part.inline_data.data)
 
                 # 3. Kiểm tra kết thúc lượt nói để trả ESP32 về chế độ lắng nghe lượt kế tiếp
                 status = getattr(message, "interaction_status", None)
@@ -741,6 +957,7 @@ class XiaozhiGeminiBridgeSession:
             logger.exception("[%s] Lỗi trong phiên Gemini Live: %s", self.device_id, safe_msg)
         finally:
             self._closed = True
+            await self.stop_music(notify_device=False)
             await self._out_opus_queue.put(None)
             reader_task.cancel()
             pacer_task.cancel()

@@ -1,18 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
+import json
 import logging
 import socket
 import time
 from typing import Any
+from urllib.parse import parse_qs
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException, Request, WebSocket
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi import FastAPI, HTTPException, Request, WebSocket
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel
 
+from auth import SESSION_COOKIE_NAME, SESSION_TTL_SEC, AdminAuthManager, render_login_html
 from config import settings
 from gemini_session import (
     LAST_MIC_CLIPS,
@@ -20,6 +24,13 @@ from gemini_session import (
     SESSION_RESUMPTION_STORE,
     XiaozhiGeminiBridgeSession,
     pcm16_to_wav,
+)
+from persona_engine import CompanionProfileStore, synthesize_persona_with_gemini
+from portal_ui import render_portal_html
+from voice_and_music import (
+    create_gemini_designed_voice,
+    create_gemini_replicated_voice,
+    synthesize_custom_voice_pcm24k,
 )
 
 logging.basicConfig(
@@ -31,6 +42,13 @@ logger = logging.getLogger("piggy.server")
 ACTIVE_SESSIONS: dict[str, XiaozhiGeminiBridgeSession] = {}
 KNOWN_DEVICES: dict[str, dict[str, Any]] = {}
 SERVER_STARTED_AT = time.time()
+
+COMPANION_STORE = CompanionProfileStore(settings.data_dir / "companion_store.json")
+AUTH_MANAGER = AdminAuthManager(
+    store_path=settings.data_dir / "admin_auth.json",
+    default_username=settings.admin_username,
+    default_password=settings.admin_password,
+)
 
 
 def get_lan_ip() -> str:
@@ -86,8 +104,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Piggy Puppy S3 - Gemini 3.8 Live Xiaozhi Server",
-    version="1.1.0",
+    title="Piggy Companion AI Studio — Gemini 3.8 Live Server",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -95,6 +113,58 @@ app = FastAPI(
 class SayRequest(BaseModel):
     device_id: str | None = None
     text: str
+
+
+class MusicPlayRequest(BaseModel):
+    device_id: str | None = None
+    query: str
+
+
+class MemoryAddRequest(BaseModel):
+    category: str = "tam_su"
+    content: str
+    mood: str = ""
+
+
+class VoiceDesignRequest(BaseModel):
+    display_name: str = "Custom Companion Voice"
+    gender: str = "female"
+    voice_prompt: str
+
+
+class VoiceReplicateRequest(BaseModel):
+    display_name: str = "Consented Replicated Voice"
+    source_b64: str
+    consent_b64: str
+    consent_confirmed: bool = False
+
+
+class PasswordUpdateRequest(BaseModel):
+    username: str
+    password: str
+
+
+def _require_portal_auth(request: Request) -> None:
+    AUTH_MANAGER.require_auth(request, fallback_api_token=settings.auth_token)
+
+
+def _pick_active_session(device_id: str | None = None) -> XiaozhiGeminiBridgeSession:
+    if not ACTIVE_SESSIONS:
+        raise HTTPException(
+            status_code=404,
+            detail="Chưa có Robot nào đang mở kênh thoại (Hãy chạm Đầu robot để kết nối trước)",
+        )
+    target = (
+        ACTIVE_SESSIONS.get(device_id.lower())
+        if device_id
+        else next(iter(ACTIVE_SESSIONS.values()))
+    )
+    if target is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị đang kết nối")
+    return target
+
+
+# ==================== 1. ENDPOINT PHẦN CỨNG ROBOT & UPTIME BOT ====================
 
 
 @app.get("/healthz")
@@ -113,7 +183,7 @@ async def healthz() -> dict[str, Any]:
 async def ota_health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "service": "piggy-gemini-live-server",
+        "service": "piggy-companion-ai-server",
         "model": settings.gemini_model,
         "active_sessions": len(ACTIVE_SESSIONS),
     }
@@ -122,11 +192,7 @@ async def ota_health() -> dict[str, Any]:
 @app.post("/xiaozhi/ota/")
 @app.post("/xiaozhi/ota")
 async def ota_config_endpoint(request: Request) -> JSONResponse:
-    """
-    Endpoint cấp phát cấu hình tự động chuẩn Xiaozhi OTA v2.
-    Tự động trả `wss://<app>.onrender.com/xiaozhi/v1/` khi chạy trên Render,
-    hoặc `ws://<IP-LAN>:8000/xiaozhi/v1/` khi chạy nội bộ!
-    """
+    """Endpoint cấp phát cấu hình tự động chuẩn Xiaozhi OTA v2."""
     device_id = request.headers.get("device-id", "").strip().lower()
     client_id = request.headers.get("client-id", "").strip()
     if not device_id:
@@ -154,9 +220,6 @@ async def ota_config_endpoint(request: Request) -> JSONResponse:
     }
 
     now_ms = int(time.time() * 1000)
-    tz_offset_min = 420  # Mặc định múi giờ Việt Nam UTC+7 (420 phút) cho đồng hồ trên màn tròn
-
-    # Không trả trường "mqtt" để ESP32 tự chọn kênh WebSocket
     response_payload = {
         "websocket": {
             "url": ws_url,
@@ -165,7 +228,7 @@ async def ota_config_endpoint(request: Request) -> JSONResponse:
         },
         "server_time": {
             "timestamp": now_ms,
-            "timezone_offset": tz_offset_min,
+            "timezone_offset": 420,
         },
         "firmware": {
             "version": body.get("application", {}).get("version", "2.5.4")
@@ -193,7 +256,6 @@ async def xiaozhi_websocket_endpoint(websocket: WebSocket) -> None:
         await websocket.close(code=1008)
         return
 
-    # Bảo mật bắt buộc khi public lên Render.com để người lạ không dùng chùa Gemini API Key
     if settings.auth_token:
         auth_hdr = websocket.headers.get("authorization", "").strip()
         expected = f"Bearer {settings.auth_token}"
@@ -216,6 +278,7 @@ async def xiaozhi_websocket_endpoint(websocket: WebSocket) -> None:
         device_id=device_id,
         client_id=client_id,
         proto_version=proto_ver,
+        profile_store=COMPANION_STORE,
     )
     ACTIVE_SESSIONS[device_id] = session
     try:
@@ -230,24 +293,142 @@ async def xiaozhi_websocket_endpoint(websocket: WebSocket) -> None:
         logger.info("Robot ngắt kết nối WebSocket: Device-Id=%s", device_id)
 
 
+# ==================== 2. ĐĂNG NHẬP & QUẢN LÝ TÀI KHOẢN WEB PORTAL ====================
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request) -> Response:
+    if AUTH_MANAGER.is_request_authenticated(request):
+        return RedirectResponse(url="/", status_code=303)
+    return HTMLResponse(render_login_html(default_user=AUTH_MANAGER.username))
+
+
+@app.post("/login")
+async def login_submit(request: Request) -> Response:
+    ctype = request.headers.get("content-type", "").lower()
+    username = ""
+    password = ""
+    if "application/json" in ctype:
+        body = await request.json()
+        username = str(body.get("username", ""))
+        password = str(body.get("password", ""))
+    else:
+        raw = (await request.body()).decode("utf-8", errors="ignore")
+        parsed = parse_qs(raw)
+        username = (parsed.get("username") or [""])[0]
+        password = (parsed.get("password") or [""])[0]
+
+    if not AUTH_MANAGER.verify_credentials(username, password):
+        if "application/json" in ctype:
+            raise HTTPException(status_code=401, detail="Sai tên đăng nhập hoặc mật khẩu")
+        return HTMLResponse(
+            render_login_html("Sai tên đăng nhập hoặc mật khẩu!", default_user=username or "admin"),
+            status_code=401,
+        )
+
+    tok = AUTH_MANAGER.create_session_token(AUTH_MANAGER.username)
+    is_https = request.headers.get("x-forwarded-proto", request.url.scheme).lower() == "https"
+    resp: Response = (
+        JSONResponse({"ok": True})
+        if "application/json" in ctype
+        else RedirectResponse(url="/", status_code=303)
+    )
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=tok,
+        max_age=SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+    )
+    return resp
+
+
+@app.get("/logout")
+@app.post("/logout")
+async def logout_endpoint() -> Response:
+    resp = RedirectResponse(url="/login", status_code=303)
+    resp.delete_cookie(SESSION_COOKIE_NAME)
+    return resp
+
+
+@app.post("/api/account/password")
+async def api_update_password(req: PasswordUpdateRequest, request: Request) -> Response:
+    _require_portal_auth(request)
+    try:
+        AUTH_MANAGER.update_credentials(req.username, req.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    tok = AUTH_MANAGER.create_session_token(AUTH_MANAGER.username)
+    resp = JSONResponse({"ok": True, "username": AUTH_MANAGER.username})
+    resp.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=tok,
+        max_age=SESSION_TTL_SEC,
+        httponly=True,
+        samesite="lax",
+    )
+    return resp
+
+
+@app.get("/", response_class=HTMLResponse)
+async def dashboard_ui(request: Request) -> Response:
+    if not AUTH_MANAGER.is_request_authenticated(request, settings.auth_token):
+        return RedirectResponse(url="/login", status_code=303)
+    http_base, _ = resolve_public_base_urls(request)
+    return HTMLResponse(
+        render_portal_html(
+            ota_url=f"{http_base}/xiaozhi/ota/",
+            health_url=f"{http_base}/healthz",
+            admin_user=AUTH_MANAGER.username,
+        )
+    )
+
+
+# ==================== 3. API QUẢN TRỊ NHÂN CÁCH, GIỌNG NÓI, KÝ ỨC & PHÁT NHẠC ====================
+
+
 @app.get("/api/status")
 async def api_status(request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
     http_base, ws_base = resolve_public_base_urls(request)
+    p_state = COMPANION_STORE.get_state(redact_secrets=True)
+    vp = p_state.get("voice_profile", {})
+    v_eng = vp.get("engine", "live_native")
+    v_label = (
+        f"Custom ({vp.get('gemini_custom_voice_id') or 'TTS'})"
+        if v_eng == "gemini_custom_tts"
+        else (
+            "External GPU TTS"
+            if v_eng == "external_clone_tts"
+            else f"Live ({vp.get('live_voice_name') or settings.gemini_voice})"
+        )
+    )
     return {
         "ota_url": f"{http_base}/xiaozhi/ota/",
         "ws_url": f"{ws_base}/xiaozhi/v1/",
         "health_url": f"{http_base}/healthz",
         "model": settings.gemini_model,
-        "voice": settings.gemini_voice,
+        "voice": vp.get("live_voice_name") or settings.gemini_voice,
         "auth_protected": bool(settings.auth_token),
         "api_key_configured": bool(
             settings.gemini_api_key and settings.gemini_api_key != "your_gemini_api_key_here"
         ),
+        "persona_summary": {
+            "robot_name": p_state.get("robot_name", "Ủn Ỉn"),
+            "owner_name": p_state.get("owner_name", "Anh"),
+            "bot_pronoun": p_state.get("bot_pronoun", "em"),
+            "user_pronoun": p_state.get("user_pronoun", "anh"),
+            "voice_engine": v_eng,
+            "voice_label": v_label,
+            "memories_count": len(p_state.get("memories", [])),
+        },
         "active_robots": [
             {
                 "device_id": dev_id,
                 "session_id": sess.session_id,
                 "emotion": sess.last_emotion,
+                "now_playing": sess.now_playing_title,
                 "last_transcript": sess.last_transcript,
                 "last_user_text": sess.last_user_text,
                 "mic_peak": sess.mic_peak,
@@ -275,11 +456,164 @@ async def api_status(request: Request) -> dict[str, Any]:
     }
 
 
+@app.get("/api/persona")
+async def api_get_persona(request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    return COMPANION_STORE.get_state(redact_secrets=True)
+
+
+@app.post("/api/persona")
+async def api_update_persona(request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    patch = await request.json()
+    if not isinstance(patch, dict):
+        raise HTTPException(status_code=400, detail="Payload phải là JSON object")
+    updated = COMPANION_STORE.update_profile(patch)
+    # Xoá Session Resumption cũ để phiên thoại tiếp theo nạp ngay tên, giọng & tính cách mới
+    SESSION_RESUMPTION_STORE.clear()
+    safe_state = COMPANION_STORE.get_state(redact_secrets=True)
+    return {"ok": True, "state": safe_state, "esoteric": updated.get("esoteric_analysis_text", "")}
+
+
+@app.post("/api/persona/synthesize")
+async def api_synthesize_persona(request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    try:
+        blueprint = await synthesize_persona_with_gemini(settings.gemini_api_key, COMPANION_STORE)
+        SESSION_RESUMPTION_STORE.clear()
+        st = COMPANION_STORE.get_state(redact_secrets=True)
+        return {
+            "ok": True,
+            "blueprint": blueprint,
+            "esoteric_analysis_text": st.get("esoteric_analysis_text", ""),
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/persona/export")
+async def api_export_persona(request: Request) -> Response:
+    _require_portal_auth(request)
+    data = json.dumps(COMPANION_STORE.get_state(redact_secrets=False), indent=2, ensure_ascii=False)
+    return Response(
+        content=data.encode("utf-8"),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="companion_persona_backup.json"'},
+    )
+
+
+@app.post("/api/persona/import")
+async def api_import_persona(request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    backup = await request.json()
+    if not isinstance(backup, dict):
+        raise HTTPException(status_code=400, detail="File backup không hợp lệ")
+    COMPANION_STORE.import_full_backup(backup)
+    SESSION_RESUMPTION_STORE.clear()
+    return {"ok": True}
+
+
+@app.post("/api/memories")
+async def api_add_memory(req: MemoryAddRequest, request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    item = COMPANION_STORE.add_memory(req.category, req.content, req.mood)
+    return {"ok": True, "item": item}
+
+
+@app.delete("/api/memories/{mem_id}")
+async def api_delete_memory(mem_id: str, request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    deleted = COMPANION_STORE.delete_memory(mem_id)
+    return {"ok": deleted}
+
+
+@app.post("/api/voices/design")
+async def api_design_voice(req: VoiceDesignRequest, request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    if len(req.voice_prompt.strip()) < 10:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập mô tả chất giọng chi tiết hơn")
+    try:
+        res = await create_gemini_designed_voice(
+            api_key=settings.gemini_api_key,
+            display_name=req.display_name,
+            voice_prompt=req.voice_prompt,
+            gender=req.gender,
+        )
+        COMPANION_STORE.add_saved_voice(res["voice_id"], req.display_name, "prompted")
+        COMPANION_STORE.update_profile({"voice_profile": {"engine": "gemini_custom_tts"}})
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/voices/replicate")
+async def api_replicate_voice(req: VoiceReplicateRequest, request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    try:
+        src_bytes = base64.b64decode(req.source_b64)
+        con_bytes = base64.b64decode(req.consent_b64)
+        res = await create_gemini_replicated_voice(
+            api_key=settings.gemini_api_key,
+            display_name=req.display_name,
+            source_audio_bytes=src_bytes,
+            consent_audio_bytes=con_bytes,
+            consent_confirmed=req.consent_confirmed,
+        )
+        COMPANION_STORE.add_saved_voice(res["voice_id"], req.display_name, "replicated")
+        COMPANION_STORE.update_profile({"voice_profile": {"engine": "gemini_custom_tts"}})
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/voices/preview")
+async def api_preview_voice(request: Request) -> Response:
+    _require_portal_auth(request)
+    st = COMPANION_STORE.get_state()
+    vp = st.get("voice_profile", {})
+    b_pro = st.get("bot_pronoun", "em")
+    u_pro = st.get("user_pronoun", "anh")
+    r_name = st.get("robot_name", "Ủn Ỉn")
+    sample_text = (
+        f"Chào {u_pro}, {b_pro} là {r_name} đây. Hôm nay của {u_pro} thế nào, kể cho {b_pro} nghe với nha!"
+    )
+    try:
+        # Cho phép nghe thử cả khi đang chọn live_native bằng cách tổng hợp qua gemini-3.8-flash-lite-tts
+        preview_vp = dict(vp)
+        if preview_vp.get("engine") == "live_native":
+            preview_vp["engine"] = "gemini_custom_tts"
+            preview_vp["gemini_custom_voice_id"] = vp.get("live_voice_name", "Aoede")
+        pcm24k = await synthesize_custom_voice_pcm24k(settings.gemini_api_key, sample_text, preview_vp)
+        if not pcm24k:
+            raise RuntimeError("Không nhận được dữ liệu âm thanh từ TTS")
+        return Response(content=pcm16_to_wav(pcm24k, 24000), media_type="audio/wav")
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/music/play")
+async def api_music_play(req: MusicPlayRequest, request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    target = _pick_active_session(req.device_id)
+    try:
+        info = await target.start_music(req.query, wait_for_intro=False)
+        return {"ok": True, "title": info["title"], "source": info.get("source", "")}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/music/stop")
+async def api_music_stop(request: Request, device_id: str | None = None) -> dict[str, Any]:
+    _require_portal_auth(request)
+    target = _pick_active_session(device_id)
+    await target.stop_music(notify_device=True)
+    return {"ok": True}
+
+
 @app.get("/api/mic.wav")
-async def api_last_mic_clip(token: str = "", device_id: str = "") -> Response:
+async def api_last_mic_clip(request: Request, device_id: str = "") -> Response:
     """Tải câu nói gần nhất mà server nhận từ Mic robot (WAV) để nghe kiểm tra Mic có thu đúng không."""
-    if settings.auth_token and token != settings.auth_token:
-        raise HTTPException(status_code=401, detail="Sai WEBSOCKET_AUTH_TOKEN")
+    _require_portal_auth(request)
     if not LAST_MIC_CLIPS:
         raise HTTPException(status_code=404, detail="Chưa có đoạn ghi âm nào từ robot")
     clip = (
@@ -297,117 +631,18 @@ async def api_last_mic_clip(token: str = "", device_id: str = "") -> Response:
 
 
 @app.post("/api/say")
-async def api_inject_prompt(
-    req: SayRequest, x_auth_token: str | None = Header(default=None)
-) -> dict[str, Any]:
-    if settings.auth_token and x_auth_token != settings.auth_token:
-        raise HTTPException(status_code=401, detail="Sai WEBSOCKET_AUTH_TOKEN")
-    if not ACTIVE_SESSIONS:
-        raise HTTPException(status_code=404, detail="Chưa có Robot Lợn Con nào đang mở kênh thoại")
-    target = (
-        ACTIVE_SESSIONS.get(req.device_id.lower())
-        if req.device_id
-        else next(iter(ACTIVE_SESSIONS.values()))
-    )
-    if target is None:
-        raise HTTPException(status_code=404, detail="Không tìm thấy thiết bị")
+async def api_inject_prompt(req: SayRequest, request: Request) -> dict[str, Any]:
+    _require_portal_auth(request)
+    target = _pick_active_session(req.device_id)
     await target.inject_text_prompt(req.text)
     return {"ok": True, "session_id": target.session_id}
-
-
-@app.get("/", response_class=HTMLResponse)
-async def dashboard_ui(request: Request) -> str:
-    http_base, _ = resolve_public_base_urls(request)
-    ota_url = f"{http_base}/xiaozhi/ota/"
-    health_url = f"{http_base}/healthz"
-    return f"""<!DOCTYPE html>
-<html lang="vi"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Piggy Gemini 3.8 Live Cloud Server</title>
-<style>
-body{{font-family:system-ui,-apple-system,sans-serif;background:#110e16;color:#f7e8f0;margin:0;padding:24px}}
-.wrap{{max-width:780px;margin:0 auto}}
-.card{{background:#1e1726;border:1px solid #3f2b4f;border-radius:16px;padding:18px;margin-bottom:16px}}
-h1{{margin:0 0 8px;color:#ff85a9;font-size:24px}}
-code{{background:#2c2138;color:#7ef0ff;padding:4px 8px;border-radius:6px;font-size:13px;word-break:break-all}}
-.badge{{display:inline-block;padding:4px 10px;border-radius:99px;font-size:12px;font-weight:600;margin:2px}}
-.ok{{background:#154c35;color:#7dffb3}} .warn{{background:#592434;color:#ff9bb5}}
-input{{background:#140f1a;border:1px solid #593b6e;color:#fff;padding:10px 12px;border-radius:10px;flex:1}}
-button{{background:#ff5c8d;color:#fff;border:none;padding:10px 18px;border-radius:10px;font-weight:600;cursor:pointer}}
-</style></head><body><div class="wrap">
-  <div class="card">
-    <h1>🐷 Piggy Puppy S3 × Gemini 3.8 Live Cloud</h1>
-    <p style="margin:6px 0">1. Điền vào mục <b>Địa chỉ OTA tùy chỉnh</b> trên ESP32-S3:</p>
-    <p><code>{ota_url}</code></p>
-    <p style="margin:6px 0">2. Link cho Bot đánh thức Render (cron-job.org / UptimeRobot mỗi 10 phút):</p>
-    <p><code>{health_url}</code></p>
-    <div id="cfg"></div>
-  </div>
-  <div class="card">
-    <h3 style="margin-top:0;color:#ffb3c9">📡 Trạng Thái Robot Trực Tuyến</h3>
-    <div id="robots">Đang tải...</div>
-  </div>
-  <div class="card">
-    <h3 style="margin-top:0;color:#ffb3c9">🎙️ Nghe Lại Câu Nói Gần Nhất Mic Robot Thu Được</h3>
-    <div id="clipinfo" style="font-size:13px;color:#ccc;margin-bottom:8px">Chưa có.</div>
-    <button onclick="loadClip()">▶ Nghe lại (cần nhập Auth Token ở ô bên dưới)</button>
-    <audio id="clip" controls style="width:100%;margin-top:8px"></audio>
-  </div>
-  <div class="card">
-    <h3 style="margin-top:0;color:#ffb3c9">💬 Nhắn Lệnh Bằng Chữ Từ Xa</h3>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
-      <input id="tok" type="password" style="max-width:170px" placeholder="Auth Token">
-      <input id="prompt" placeholder="Ví dụ: Ủn Ỉn ơi nhảy múa và vẫy đuôi đi!">
-      <button onclick="sendPrompt()">Gửi</button>
-    </div>
-  </div>
-</div>
-<script>
-async function refresh(){{
-  const r=await fetch('/api/status');const d=await r.json();
-  document.getElementById('cfg').innerHTML=
-    `<span class="badge ${{d.api_key_configured?'ok':'warn'}}">${{d.api_key_configured?'✅ Đã nạp GEMINI_API_KEY':'⚠️ Chưa cấu hình GEMINI_API_KEY'}}</span>`+
-    `<span class="badge ok">Model: ${{d.model}}</span><span class="badge ok">Voice: ${{d.voice}}</span>`+
-    `<span class="badge ok">🔒 Token Auth: ${{d.auth_protected?'Bật':'Tắt'}}</span>`;
-  const ci=document.getElementById('clipinfo');
-  if(d.mic_clips&&d.mic_clips.length){{
-    ci.innerHTML=d.mic_clips.map(c=>`${{c.device_id}}: ${{c.seconds}}s lúc ${{new Date(c.ts*1000).toLocaleTimeString()}} | đỉnh ${{c.peak}}/32767 | tốc độ ${{c.measured_rate_hz||'?'}}/${{c.expected_rate_hz}} Hz`).join('<br>');
-  }}
-  const box=document.getElementById('robots');
-  if(!d.active_robots.length){{
-    box.innerHTML='<p style="color:#aaa">Hiện chưa có phiên thoại mở (Mang robot đi bất cứ đâu có Wi-Fi và gọi Wake Word / chạm đầu để kết nối).</p>';
-  }}else{{
-    box.innerHTML=d.active_robots.map(b=>`<div style="padding:10px;background:#291f35;border-radius:10px;margin-bottom:8px">
-      <b>MAC:</b> ${{b.device_id}} | <b>Cảm xúc:</b> ${{b.emotion}} | <b>Trí nhớ 2h:</b> ${{b.has_memory?'Đã lưu':'Mới'}}<br>
-      <b>Công cụ MCP (${{b.tools.length}}):</b> <small>${{b.tools.join(', ')}}</small><br>
-      <b>Mic:</b> đã nhận ${{b.mic_kb}} KB | đỉnh âm ${{b.mic_peak}} / 32767 ${{b.mic_peak<300?'⚠️ quá nhỏ (mic chưa thu)':(b.mic_peak>32000?'⚠️ bị rè/vỡ tiếng':'✅')}}<br>
-      <b>Tốc độ mẫu Mic:</b> ${{b.mic_rate_hz||'?'}} / ${{b.mic_expected_hz}} Hz ${{b.mic_rate_hz&&b.mic_rate_hz<b.mic_expected_hz*0.9?'⚠️ bị rơi mẫu (tiếng bị cắt vụn)':(b.mic_rate_hz?'✅':'')}}<br>
-      ${{b.last_user_text?`<b>Robot nghe được:</b> <i>${{b.last_user_text}}</i><br>`:''}}
-      ${{b.last_transcript?`<b>Đang nói:</b> <i>${{b.last_transcript}}</i>`:''}}
-    </div>`).join('');
-  }}
-}}
-function loadClip(){{
-  const tk=document.getElementById('tok').value;
-  const a=document.getElementById('clip');
-  a.src='/api/mic.wav?token='+encodeURIComponent(tk)+'&t='+Date.now();
-  a.play().catch(()=>alert('Chưa có ghi âm hoặc sai Token'));
-}}
-async function sendPrompt(){{
-  const el=document.getElementById('prompt'),tk=document.getElementById('tok');
-  if(!el.value.trim())return;
-  const r=await fetch('/api/say',{{method:'POST',headers:{{'Content-Type':'application/json','X-Auth-Token':tk.value}},body:JSON.stringify({{text:el.value}})}});
-  if(r.ok)el.value='';else alert('Lỗi xác thực Token hoặc Robot hiện đang nghỉ chờ!');
-}}
-refresh();setInterval(refresh,3000);
-</script></body></html>"""
 
 
 if __name__ == "__main__":
     lan_ip = get_lan_ip()
     logger.info("============================================================")
-    logger.info("🐷 Piggy Gemini 3.8 Live Server đang khởi động (Port %d)!", settings.port)
-    logger.info("👉 Dashboard quản lý : http://%s:%d/", lan_ip, settings.port)
+    logger.info("🐷✨ Companion AI Studio Server đang khởi động (Port %d)!", settings.port)
+    logger.info("👉 Web Portal (Login): http://%s:%d/login", lan_ip, settings.port)
     logger.info("👉 Địa chỉ OTA ESP32 : http://%s:%d/xiaozhi/ota/", lan_ip, settings.port)
     logger.info("👉 Healthcheck Bot   : http://%s:%d/healthz", lan_ip, settings.port)
     logger.info("============================================================")

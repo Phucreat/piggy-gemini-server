@@ -273,7 +273,58 @@ class DeviceMcpBridge:
                     "required": ["emotion"],
                 },
                 **fn_kwargs,
-            )
+            ),
+            types.FunctionDeclaration(
+                name="save_user_memory",
+                description=(
+                    "Save an important personal memory, feeling, preference, life event, or confiding "
+                    "note shared by the user so you remember it across future conversations."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "category": {
+                            "type": "STRING",
+                            "description": "Short tag: tam_su, so_thich, ky_niem, cong_viec, thoi_quen",
+                        },
+                        "content": {
+                            "type": "STRING",
+                            "description": "Concise Vietnamese summary of what the user shared.",
+                        },
+                        "mood": {
+                            "type": "STRING",
+                            "description": "User's emotional state when sharing (e.g. vui, buon, met, nho).",
+                        },
+                    },
+                    "required": ["content"],
+                },
+                **fn_kwargs,
+            ),
+            types.FunctionDeclaration(
+                name="play_music",
+                description=(
+                    "Search and stream music from YouTube (song title + artist, or YouTube link) "
+                    "or relaxing radio (radio:lofi, radio:acoustic, radio:ambient, radio:jazz) "
+                    "directly through the robot's speaker."
+                ),
+                parameters={
+                    "type": "OBJECT",
+                    "properties": {
+                        "query": {
+                            "type": "STRING",
+                            "description": "Song name + artist, YouTube URL, or radio:lofi / radio:acoustic.",
+                        }
+                    },
+                    "required": ["query"],
+                },
+                **fn_kwargs,
+            ),
+            types.FunctionDeclaration(
+                name="stop_music",
+                description="Stop any music or radio currently streaming on the robot speaker.",
+                parameters={"type": "OBJECT", "properties": {}},
+                **fn_kwargs,
+            ),
         ]
 
         for tool in self.raw_tools:
