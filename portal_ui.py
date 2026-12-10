@@ -71,6 +71,18 @@ code{{background:#281e36;color:#7ef0ff;padding:4px 8px;border-radius:6px;font-si
       <div id="robots">Đang tải...</div>
     </div>
     <div class="card">
+      <h3>🔊 Khuếch Đại Âm Lượng Loa Phần Mềm (Không Cần Nạp Lại Code Mạch)</h3>
+      <p style="margin:0 0 8px;font-size:12.5px;color:#bca8d1">Tăng biên độ sóng âm 24kHz trực tiếp từ Server kèm lọc cắt siêu trầm 150Hz &amp; chống vỡ tiếng (Áp dụng tức thì cho cả giọng nói AI lẫn nhạc YouTube/Radio):</p>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+        <span style="font-size:13px;min-width:130px">Độ khuếch đại: <b id="lbl_gain" style="color:#7dffb3">280%</b></span>
+        <input id="spk_gain" type="range" min="50" max="600" step="10" value="280" style="flex:1;accent-color:#ff5c8d" oninput="document.getElementById('lbl_gain').textContent=this.value+'%'" onchange="saveSpeakerBoost()">
+      </div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer;font-weight:500">
+        <input id="spk_agc" type="checkbox" checked style="width:auto" onchange="saveSpeakerBoost()">
+        <span>⚡ Bật <b>Loudness Maximizer (AGC)</b> — Tự động đẩy các câu nói nhỏ to rõ gấp 2–3 lần mà không rè</span>
+      </label>
+    </div>
+    <div class="card">
       <h3>💬 Nhắn Lời Tâm Sự / Điều Khiển Từ Xa</h3>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <input id="prompt" placeholder="Ví dụ: Hôm nay anh hơi mệt, tâm sự với anh một chút nha..." onkeydown="if(event.key==='Enter')sendPrompt()">
@@ -322,6 +334,10 @@ async function loadPersona(){{
   document.getElementById('p_blueprint').value=d.synthesized_persona_blueprint||'';
 
   const vp=d.voice_profile||{{}};
+  const gPct=vp.speaker_gain_pct??280;
+  document.getElementById('spk_gain').value=gPct;
+  document.getElementById('lbl_gain').textContent=gPct+'%';
+  document.getElementById('spk_agc').checked=(vp.speaker_agc!==false);
   document.getElementById('v_engine').value=vp.engine||'live_native';
   document.getElementById('v_live_name').value=vp.live_voice_name||'Aoede';
   document.getElementById('v_custom_id').value=vp.gemini_custom_voice_id||'';
@@ -521,6 +537,13 @@ async function changePassword(){{
   const d=await r.json();
   if(r.ok){{document.getElementById('acc_pass').value='';toast('🔐 Đã cập nhật thông tin đăng nhập!');}}
   else toast('⚠️ '+(d.detail||'Lỗi đổi mật khẩu'),true);
+}}
+
+async function saveSpeakerBoost(){{
+  const g=parseInt(document.getElementById('spk_gain').value,10)||280;
+  const agc=document.getElementById('spk_agc').checked;
+  const r=await fetch('/api/speaker_boost',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{speaker_gain_pct:g,speaker_agc:agc}})}});
+  if(r.ok)toast(`🔊 Đã đặt khuếch đại loa Server: ${{g}}% ${{agc?'+ AGC':''}}`);
 }}
 
 async function sendPrompt(){{

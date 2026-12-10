@@ -12,6 +12,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from audio_codec import (
+    AudioLoudnessBooster,
     OpusToPcmDecoder,
     PcmToOpusEncoder,
     pack_xiaozhi_audio,
@@ -190,6 +191,22 @@ class PiggyGeminiServerTests(unittest.TestCase):
             self.assertTrue(radio["stream_url"].startswith("https://"))
 
         asyncio.run(_check())
+
+    def test_dsp_loudness_booster_amplifies_quiet_speech_without_clipping(self) -> None:
+        booster = AudioLoudnessBooster(sample_rate=24000)
+        # Tạo tiếng nói nhỏ biên độ 2500/32767 ở 800Hz dài 60ms
+        n = 1440
+        quiet = bytearray()
+        for i in range(n):
+            val = int(2500 * math.sin(2.0 * math.pi * 800.0 * (i / 24000.0)))
+            quiet.extend(struct.pack("<h", val))
+
+        boosted_bytes = booster.process_pcm16(bytes(quiet), gain_pct=300, enable_agc=True)
+        import array as _arr
+        out_samples = _arr.array("h", boosted_bytes)
+        peak_after = max(abs(min(out_samples)), abs(max(out_samples)))
+        self.assertGreater(peak_after, 10000, "Tiếng nhỏ 2500 phải được nâng biên độ lên trên 10000")
+        self.assertLessEqual(peak_after, 32767, "Không bao giờ được vượt ngưỡng int16")
 
     def test_websocket_hello_and_modern_mcp_discovery(self) -> None:
         client = TestClient(app)

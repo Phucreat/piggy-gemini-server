@@ -288,6 +288,8 @@ DEFAULT_COMPANION_STATE: dict[str, Any] = {
     "voice_profile": {
         "engine": "live_native",           # live_native | gemini_custom_tts | external_clone_tts
         "live_voice_name": "Aoede",        # Aoede, Kore, Leda, Zephyr (nữ mềm mại), Puck, Charon...
+        "speaker_gain_pct": 280,           # Khuếch đại phần mềm trên Server: 50%..600% (mặc định 280% = to gấp ~3 lần)
+        "speaker_agc": True,               # Tự động nén nâng giọng nhỏ (Loudness Maximizer)
         "gemini_custom_voice_id": "",      # voice_... từ Gemini Voice Design hoặc Voice Replication
         "gemini_tts_style": "warm, gentle, affectionate Vietnamese female voice",
         "external_tts_url": "",            # Ví dụ http://<IP-GPU-PC>:8020/v1/audio/speech (Mimvox/F5-TTS/GPT-SoVITS bridge)

@@ -144,6 +144,11 @@ class PasswordUpdateRequest(BaseModel):
     password: str
 
 
+class SpeakerBoostRequest(BaseModel):
+    speaker_gain_pct: int = 280
+    speaker_agc: bool = True
+
+
 def _require_portal_auth(request: Request) -> None:
     AUTH_MANAGER.require_auth(request, fallback_api_token=settings.auth_token)
 
@@ -511,6 +516,17 @@ async def api_import_persona(request: Request) -> dict[str, Any]:
     COMPANION_STORE.import_full_backup(backup)
     SESSION_RESUMPTION_STORE.clear()
     return {"ok": True}
+
+
+@app.post("/api/speaker_boost")
+async def api_speaker_boost(req: SpeakerBoostRequest, request: Request) -> dict[str, Any]:
+    """Cập nhật tức thì độ khuếch đại loa phần mềm ngay giữa phiên thoại (không xoá trí nhớ phiên)."""
+    _require_portal_auth(request)
+    g = max(50, min(600, int(req.speaker_gain_pct)))
+    COMPANION_STORE.update_profile(
+        {"voice_profile": {"speaker_gain_pct": g, "speaker_agc": bool(req.speaker_agc)}}
+    )
+    return {"ok": True, "speaker_gain_pct": g, "speaker_agc": bool(req.speaker_agc)}
 
 
 @app.post("/api/memories")

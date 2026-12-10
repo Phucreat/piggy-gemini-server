@@ -1,7 +1,9 @@
 from __future__ import annotations
 
-import struct
+import array
 from fractions import Fraction
+import math
+import struct
 import av
 
 
@@ -127,3 +129,81 @@ class PcmToOpusEncoder:
         padded = bytes(self._buffer) + (b"\x00" * pad_len)
         self._buffer.clear()
         return self._encode_exact_frame(padded)
+
+
+class AudioLoudnessBooster:
+    """
+    Bộ DSP tăng âm lượng phần mềm cho loa mini MAX98357A (24kHz PCM16 Mono):
+    1. Lọc thông cao ~150Hz cắt dải siêu trầm vô ích làm rè màng loa nhỏ và ngốn công suất.
+    2. Nén dải động tự động (AGC / Loudness Maximizer) đẩy các âm tiết nói nhỏ lên rõ nét.
+    3. Khuếch đại Pre-Amp tuỳ chỉnh (50%..600%) kèm Soft-Knee Tanh Brickwall Limiter ở ngưỡng ±31200
+       giúp tiếng to gấp 3-5 lần mà tuyệt đối không bị tràn số (digital clipping).
+    """
+
+    def __init__(self, sample_rate: int = 24000, hpf_hz: float = 150.0) -> None:
+        rc = 1.0 / (2.0 * math.pi * hpf_hz)
+        dt = 1.0 / float(sample_rate)
+        self._alpha = rc / (rc + dt)
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._agc_env = 5000.0
+
+    def reset(self) -> None:
+        self._prev_x = 0.0
+        self._prev_y = 0.0
+        self._agc_env = 5000.0
+
+    def process_pcm16(
+        self, pcm_bytes: bytes, gain_pct: int = 280, enable_agc: bool = True
+    ) -> bytes:
+        if not pcm_bytes or len(pcm_bytes) < 2:
+            return pcm_bytes
+        if gain_pct == 100 and not enable_agc:
+            return pcm_bytes
+
+        samples = array.array("h", pcm_bytes[: (len(pcm_bytes) // 2) * 2])
+        n = len(samples)
+        if n == 0:
+            return pcm_bytes
+
+        base_gain = max(0.2, min(8.0, gain_pct / 100.0))
+
+        # Tính AGC theo khung mượt mà để nâng các câu nói nhỏ của Gemini Live lên sát mức đầy loa
+        agc_mult = 1.0
+        if enable_agc:
+            frame_peak = max(abs(min(samples)), abs(max(samples)))
+            if frame_peak > 350:  # Chỉ nâng khi thực sự có tiếng nói/nhạc (không nâng nhiễu nền tĩnh)
+                attack = 0.35 if frame_peak > self._agc_env else 0.08
+                self._agc_env += attack * (frame_peak - self._agc_env)
+                # Mục tiêu đưa đỉnh trung bình trước pre-amp lên ~14000/32767 (tối đa bù thêm 2.3x)
+                agc_mult = max(0.85, min(2.3, 14000.0 / max(1200.0, self._agc_env)))
+
+        total_gain = base_gain * agc_mult
+        alpha = self._alpha
+        px = self._prev_x
+        py = self._prev_y
+        tanh = math.tanh
+
+        for i in range(n):
+            x = float(samples[i])
+            # 1st-order 150Hz High-Pass Filter
+            y = alpha * (py + x - px)
+            px = x
+            py = y
+
+            # Khuếch đại + Soft-Knee Tanh Limiter (tuyến tính tới 65% biên độ, nén mềm tới ±31500)
+            v = (y * total_gain) / 32768.0
+            av_val = abs(v)
+            if av_val > 0.65:
+                soft = 0.65 + 0.31 * tanh((av_val - 0.65) / 0.35)
+                v = soft if v >= 0.0 else -soft
+            out_i = int(v * 32767.0)
+            if out_i > 32767:
+                out_i = 32767
+            elif out_i < -32768:
+                out_i = -32768
+            samples[i] = out_i
+
+        self._prev_x = px
+        self._prev_y = py
+        return samples.tobytes()

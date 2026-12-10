@@ -17,6 +17,7 @@ from google import genai
 from google.genai import types
 
 from audio_codec import (
+    AudioLoudnessBooster,
     OpusToPcmDecoder,
     PcmToOpusEncoder,
     pack_xiaozhi_audio,
@@ -117,6 +118,7 @@ class XiaozhiGeminiBridgeSession:
             sample_rate=cfg.output_sample_rate,
             frame_duration_ms=cfg.opus_frame_duration_ms,
         )
+        self.booster = AudioLoudnessBooster(sample_rate=cfg.output_sample_rate)
         self.mcp = DeviceMcpBridge(self.send_ws_json)
         self.mcp.session_id = self.session_id
 
@@ -217,16 +219,21 @@ class XiaozhiGeminiBridgeSession:
     async def _enqueue_pcm24k(self, pcm24k: bytes) -> None:
         if not pcm24k:
             return
+        vp = self._get_voice_profile()
+        gain_pct = int(vp.get("speaker_gain_pct", 280) or 280)
+        agc_on = bool(vp.get("speaker_agc", True))
+        boosted = self.booster.process_pcm16(pcm24k, gain_pct=gain_pct, enable_agc=agc_on)
+
         await self._start_tts_if_needed()
         if self._audio_format == "pcm16":
-            self._pcm_out_buf.extend(pcm24k)
+            self._pcm_out_buf.extend(boosted)
             frame_bytes = self.encoder.frame_bytes  # 2880 bytes = 60ms @ 24kHz
             while len(self._pcm_out_buf) >= frame_bytes:
                 chunk = bytes(self._pcm_out_buf[:frame_bytes])
                 del self._pcm_out_buf[:frame_bytes]
                 await self._out_opus_queue.put(chunk)
         else:
-            for opus_pkt in self.encoder.feed_pcm(pcm24k):
+            for opus_pkt in self.encoder.feed_pcm(boosted):
                 await self._out_opus_queue.put(opus_pkt)
 
     async def _speak_hybrid_sentence(self, sentence: str) -> None:
@@ -337,6 +344,7 @@ class XiaozhiGeminiBridgeSession:
 
     def _clear_downlink_audio(self) -> None:
         self.encoder.reset()
+        self.booster.reset()
         self._pcm_out_buf.clear()
         self._fallback_native_pcm.clear()
         while not self._out_opus_queue.empty():
