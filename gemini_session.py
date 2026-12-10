@@ -145,6 +145,7 @@ class XiaozhiGeminiBridgeSession:
         self.now_playing_title: str = ""
         self._music_cancel: threading.Event | None = None
         self._music_task: asyncio.Task[Any] | None = None
+        self._live_cast_active: bool = False
         self._fallback_native_pcm = bytearray()
 
     def _track_mic(self, pcm_in: bytes) -> None:
@@ -256,9 +257,12 @@ class XiaozhiGeminiBridgeSession:
             await self._enqueue_pcm24k(fb)
 
     async def stop_music(self, notify_device: bool = True) -> None:
-        was_playing = bool(self.now_playing_title) or (
-            self._music_task is not None and not self._music_task.done()
+        was_playing = (
+            bool(self.now_playing_title)
+            or self._live_cast_active
+            or (self._music_task is not None and not self._music_task.done())
         )
+        self._live_cast_active = False
         if self._music_cancel is not None:
             self._music_cancel.set()
         if self._music_task is not None and not self._music_task.done():
@@ -341,6 +345,75 @@ class XiaozhiGeminiBridgeSession:
 
         self._music_task = asyncio.create_task(_runner())
         return info
+
+    async def play_uploaded_pcm24k(self, title: str, pcm24k: bytes) -> None:
+        """Phát file nhạc MP3/M4A/WAV do người dùng tải lên từ máy tính/điện thoại ra loa Robot."""
+        await self.stop_music(notify_device=False)
+        cancel_ev = threading.Event()
+        self._music_cancel = cancel_ev
+        clean_title = (title or "Nhạc tải lên")[:60]
+        self.now_playing_title = clean_title
+
+        async def _file_runner() -> None:
+            try:
+                await self.send_ws_json(
+                    {"session_id": self.session_id, "type": "llm", "emotion": "happy"}
+                )
+                await self._start_tts_if_needed()
+                await self.send_ws_json(
+                    {
+                        "session_id": self.session_id,
+                        "type": "tts",
+                        "state": "sentence_start",
+                        "text": f"🎵 {clean_title[:42]}",
+                    }
+                )
+                step = 2880  # 60ms @ 24kHz
+                for off in range(0, len(pcm24k), step):
+                    if cancel_ev.is_set() or self._closed:
+                        break
+                    # Giữ hàng đợi không vượt quá ~3 giây để bấm Dừng Nhạc phản hồi ngay lập tức
+                    while self._out_opus_queue.qsize() > 45 and not cancel_ev.is_set() and not self._closed:
+                        await asyncio.sleep(0.05)
+                    await self._enqueue_pcm24k(pcm24k[off : off + step])
+                if not cancel_ev.is_set() and not self._closed:
+                    await self._finish_tts_if_needed()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                cancel_ev.set()
+                if self.now_playing_title == clean_title:
+                    self.now_playing_title = ""
+
+        self._music_task = asyncio.create_task(_file_runner())
+
+    async def start_live_cast(self, title: str = "Tab YouTube / Trình duyệt") -> None:
+        """Mở kênh truyền âm thanh trực tiếp thời gian thực từ Tab trình duyệt của người dùng ra loa Robot."""
+        await self.stop_music(notify_device=False)
+        self._live_cast_active = True
+        self.now_playing_title = title[:60]
+        await self.send_ws_json(
+            {"session_id": self.session_id, "type": "llm", "emotion": "happy"}
+        )
+        await self._start_tts_if_needed()
+        await self.send_ws_json(
+            {
+                "session_id": self.session_id,
+                "type": "tts",
+                "state": "sentence_start",
+                "text": f"🖥️ {self.now_playing_title[:40]}",
+            }
+        )
+
+    async def feed_live_cast_pcm24k(self, pcm24k_chunk: bytes) -> bool:
+        """Nhận khung PCM16 24kHz trực tiếp từ trình duyệt; trả False nếu người dùng/robot đã bấm dừng."""
+        if not self._live_cast_active or self._closed:
+            return False
+        # Chống trễ tích luỹ nếu mạng giật (giữ độ trễ < 0.8s)
+        if self._out_opus_queue.qsize() > 14:
+            return True
+        await self._enqueue_pcm24k(pcm24k_chunk)
+        return True
 
     def _clear_downlink_audio(self) -> None:
         self.encoder.reset()

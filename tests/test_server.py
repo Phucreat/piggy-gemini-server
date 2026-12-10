@@ -23,6 +23,8 @@ from mcp_bridge import DeviceMcpBridge, mcp_name_to_gemini
 from persona_engine import CompanionProfileStore, compute_esoteric_profile
 from server import app
 from voice_and_music import (
+    _clean_song_title_for_search,
+    _normalize_youtube_url,
     create_gemini_replicated_voice,
     normalize_audio_to_wav24k_b64,
     resolve_music_query,
@@ -207,6 +209,21 @@ class PiggyGeminiServerTests(unittest.TestCase):
         peak_after = max(abs(min(out_samples)), abs(max(out_samples)))
         self.assertGreater(peak_after, 10000, "Tiếng nhỏ 2500 phải được nâng biên độ lên trên 10000")
         self.assertLessEqual(peak_after, 32767, "Không bao giờ được vượt ngưỡng int16")
+
+    def test_youtube_mix_url_normalization(self) -> None:
+        mix_url = "https://www.youtube.com/watch?v=wwS2wAbdgyQ&list=RDwwS2wAbdgyQ&start_radio=1"
+        self.assertEqual(
+            _normalize_youtube_url(mix_url),
+            "https://www.youtube.com/watch?v=wwS2wAbdgyQ",
+        )
+        self.assertEqual(
+            _normalize_youtube_url("https://youtu.be/wwS2wAbdgyQ?si=abc123"),
+            "https://www.youtube.com/watch?v=wwS2wAbdgyQ",
+        )
+        self.assertEqual(
+            _clean_song_title_for_search("Nơi Này Có Anh (Official MV) [4K]"),
+            "Nơi Này Có Anh",
+        )
 
     def test_websocket_hello_and_modern_mcp_discovery(self) -> None:
         client = TestClient(app)

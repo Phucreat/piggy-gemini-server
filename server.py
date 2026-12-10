@@ -30,6 +30,7 @@ from portal_ui import render_portal_html
 from voice_and_music import (
     create_gemini_designed_voice,
     create_gemini_replicated_voice,
+    decode_audio_bytes_to_pcm24k,
     synthesize_custom_voice_pcm24k,
 )
 
@@ -624,6 +625,79 @@ async def api_music_stop(request: Request, device_id: str | None = None) -> dict
     target = _pick_active_session(device_id)
     await target.stop_music(notify_device=True)
     return {"ok": True}
+
+
+@app.post("/api/music/upload")
+async def api_music_upload(
+    request: Request, title: str = "Nhạc tải lên", device_id: str | None = None
+) -> dict[str, Any]:
+    """Nhận file nhạc (.mp3, .m4a, .wav, .ogg) từ máy tính/điện thoại, giải mã 24kHz và phát thẳng ra loa Robot."""
+    _require_portal_auth(request)
+    target = _pick_active_session(device_id)
+    raw = await request.body()
+    if not raw or len(raw) > 28 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File nhạc trống hoặc vượt quá 28 MB")
+    try:
+        pcm24k = await asyncio.to_thread(decode_audio_bytes_to_pcm24k, raw, 24000)
+        if not pcm24k:
+            raise RuntimeError("Không giải mã được định dạng âm thanh này")
+        await target.play_uploaded_pcm24k(title=title, pcm24k=pcm24k)
+        return {"ok": True, "title": title, "seconds": round(len(pcm24k) / 48000.0, 1)}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.websocket("/ws/cast_audio")
+async def ws_browser_tab_audio_cast(websocket: WebSocket) -> None:
+    """
+    Nhận luồng âm thanh 24kHz PCM16 thời gian thực từ Tab YouTube / Spotify trên trình duyệt của người dùng
+    và truyền trực tiếp ra loa Robot (phát được 100% mọi video YouTube không bao giờ lo chặn IP Cloud!).
+    """
+    cookie_tok = websocket.cookies.get(SESSION_COOKIE_NAME)
+    q_tok = websocket.query_params.get("token", "").strip()
+    authed = bool(AUTH_MANAGER.verify_session_token(cookie_tok)) or (
+        bool(settings.auth_token) and q_tok == settings.auth_token
+    )
+    if not authed:
+        await websocket.close(code=1008)
+        return
+
+    if not ACTIVE_SESSIONS:
+        await websocket.accept()
+        await websocket.send_text(
+            json.dumps({"error": "Chưa có Robot nào đang mở kênh thoại (Hãy chạm Đầu robot trước)"})
+        )
+        await websocket.close(code=1008)
+        return
+
+    dev_id = websocket.query_params.get("device_id", "").strip().lower()
+    target = ACTIVE_SESSIONS.get(dev_id) if dev_id else next(iter(ACTIVE_SESSIONS.values()))
+    if target is None:
+        await websocket.close(code=1008)
+        return
+
+    title = websocket.query_params.get("title", "Trực tiếp từ Tab YouTube").strip()
+    await websocket.accept()
+    await target.start_live_cast(title or "Trực tiếp từ Tab YouTube")
+    try:
+        while True:
+            msg = await websocket.receive()
+            if msg.get("type") == "websocket.disconnect":
+                break
+            chunk = msg.get("bytes")
+            if chunk:
+                keep_going = await target.feed_live_cast_pcm24k(chunk)
+                if not keep_going:
+                    break
+    except Exception:
+        pass
+    finally:
+        if target._live_cast_active:
+            await target.stop_music(notify_device=True)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 @app.get("/api/mic.wav")

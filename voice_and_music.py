@@ -4,9 +4,11 @@ import asyncio
 import base64
 import io
 import logging
+import re
 import struct
 import threading
 from typing import Any, AsyncIterator
+from urllib.parse import parse_qs, urlparse
 
 import av
 import httpx
@@ -286,10 +288,101 @@ def _match_curated_radio(query: str) -> dict[str, Any] | None:
     return None
 
 
+def _normalize_youtube_url(raw_url: str) -> str | None:
+    """Tách mã video chuẩn từ các link YouTube Mix (&list=RD..., &start_radio=1), Shorts hoặc youtu.be."""
+    try:
+        u = urlparse(raw_url.strip())
+    except Exception:
+        return None
+    host = (u.netloc or "").lower()
+    if not any(h in host for h in ("youtube.com", "youtu.be")):
+        return None
+    vid = ""
+    if "youtu.be" in host:
+        vid = u.path.strip("/").split("/")[0]
+    elif u.path.startswith(("/shorts/", "/live/", "/embed/")):
+        parts = [p for p in u.path.split("/") if p]
+        if len(parts) >= 2:
+            vid = parts[1]
+    else:
+        qs = parse_qs(u.query)
+        vid = (qs.get("v") or [""])[0]
+    vid = re.sub(r"[^A-Za-z0-9_-]", "", vid)
+    return f"https://www.youtube.com/watch?v={vid}" if len(vid) >= 6 else None
+
+
+async def _fetch_youtube_oembed_title(clean_yt_url: str) -> str:
+    """Đọc tiêu đề bài hát từ API công khai chính thức YouTube oEmbed (không scraping, không vướng bot gate)."""
+    try:
+        async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as hc:
+            r = await hc.get(
+                "https://www.youtube.com/oembed",
+                params={"url": clean_yt_url, "format": "json"},
+            )
+            if r.status_code == 200:
+                data = r.json()
+                return str(data.get("title") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _clean_song_title_for_search(title: str) -> str:
+    cleaned = re.sub(
+        r"[\(\[\{][^)\]\}]*(official|mv|music video|lyric|lyrics|audio|visualizer|4k|hd)[^)\]\}]*[\)\]\}]",
+        " ",
+        title,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -|")
+    return cleaned or title
+
+
+def _extract_ytdlp_sync(target: str, source_tag: str, prefer_http_mp3: bool = False) -> dict[str, Any]:
+    fmt = (
+        "http_mp3_1_0/bestaudio[protocol^=http][protocol!=http_dash_segments]/bestaudio/best"
+        if prefer_http_mp3
+        else "bestaudio[acodec*=opus]/bestaudio[ext=m4a]/bestaudio/best"
+    )
+    ydl_opts = {
+        "format": fmt,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 12,
+        "extract_flat": False,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(target, download=False)
+        if not info:
+            raise RuntimeError("Không tìm thấy bài hát phù hợp")
+        if "entries" in info:
+            entries = [e for e in (info["entries"] or []) if e]
+            if not entries:
+                raise RuntimeError("Không tìm thấy kết quả khớp tên bài hát")
+            info = entries[0]
+        stream_url = info.get("url")
+        if not stream_url:
+            raise RuntimeError("Không lấy được luồng âm thanh trực tiếp")
+        return {
+            "title": str(info.get("title") or target)[:90],
+            "stream_url": str(stream_url),
+            "webpage_url": str(info.get("webpage_url") or ""),
+            "duration": int(info.get("duration") or 0),
+            "headers": dict(info.get("http_headers") or {}),
+            "source": source_tag,
+        }
+
+
 async def resolve_music_query(query_or_url: str) -> dict[str, Any]:
     """
-    Tìm bài hát trên YouTube (bằng tên bài hát hoặc link YouTube), hoặc mở link stream MP3/M3U8 / Radio có sẵn.
-    Không vượt bất kỳ cổng CAPTCHA/anti-bot nào; nếu IP Cloud bị YouTube giới hạn sẽ báo rõ hoặc chuyển Radio khi phù hợp.
+    Tìm và mở luồng nhạc theo thứ tự thông minh:
+    1. Đài Radio cài sẵn (`radio:lofi`...).
+    2. Link stream âm thanh trực tiếp (`.mp3`, `.m4a`, `.aac`, `.ogg`, `.wav`, `.m3u8`, Icecast) hoặc link SoundCloud.
+    3. Link YouTube (tự cắt bỏ `&list=RD...` Mix gây lỗi): thử trích xuất trực tiếp; nếu IP máy chủ Cloud Render
+       bị YouTube chặn xác minh trình duyệt, tự động lấy đúng tên bài hát qua YouTube oEmbed và tìm phát bản nhạc
+       tương ứng từ SoundCloud (`scsearch1:`)!
+    4. Tìm theo tên bài hát: thử YouTube -> tự động dự phòng sang SoundCloud (`scsearch1:`) & Đài Radio!
     """
     q = query_or_url.strip()
     if not q:
@@ -301,54 +394,52 @@ async def resolve_music_query(query_or_url: str) -> dict[str, Any]:
     if preset:
         return preset
 
-    # 2. Nếu là link trực tiếp tới file/stream âm thanh (.mp3, .aac, .m4a, .ogg, .wav, .m3u8, icecast)
     low = q.lower()
-    if (low.startswith("http://") or low.startswith("https://")) and not any(
-        d in low for d in ("youtube.com", "youtu.be", "music.youtube.com")
-    ):
+    is_url = low.startswith("http://") or low.startswith("https://")
+
+    # 2. Link SoundCloud / Bandcamp / Mixcloud -> trích xuất qua yt-dlp
+    if is_url and any(d in low for d in ("soundcloud.com", "snd.sc", "bandcamp.com", "mixcloud.com")):
+        return await asyncio.to_thread(_extract_ytdlp_sync, q, "soundcloud", True)
+
+    # 3. Link file/stream âm thanh trực tiếp (.mp3, .m4a, .ogg, .wav, .m3u8, icecast...)
+    clean_yt = _normalize_youtube_url(q) if is_url else None
+    if is_url and clean_yt is None:
         title_guess = q.rstrip("/").split("/")[-1][:60] or "Luồng nhạc trực tuyến"
         return {"title": title_guess, "stream_url": q, "headers": {}, "source": "direct"}
 
-    # 3. Truy vấn YouTube qua yt-dlp
-    target = q if (low.startswith("http://") or low.startswith("https://")) else f"ytsearch1:{q}"
-
-    def _extract() -> dict[str, Any]:
-        ydl_opts = {
-            "format": "bestaudio[acodec*=opus]/bestaudio[ext=m4a]/bestaudio/best",
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "socket_timeout": 12,
-            "extract_flat": False,
-        }
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(target, download=False)
-            if not info:
-                raise RuntimeError("Không tìm thấy bài hát phù hợp")
-            if "entries" in info:
-                entries = [e for e in (info["entries"] or []) if e]
-                if not entries:
-                    raise RuntimeError("Không tìm thấy kết quả nào trên YouTube")
-                info = entries[0]
-            stream_url = info.get("url")
-            if not stream_url:
-                raise RuntimeError("Không lấy được luồng âm thanh trực tiếp")
-            return {
-                "title": str(info.get("title") or q)[:90],
-                "stream_url": str(stream_url),
-                "webpage_url": str(info.get("webpage_url") or ""),
-                "duration": int(info.get("duration") or 0),
-                "headers": dict(info.get("http_headers") or {}),
-                "source": "youtube",
-            }
-
+    # 4. Link YouTube hoặc Tìm kiếm tên bài hát
+    yt_target = clean_yt if clean_yt else f"ytsearch1:{q}"
     try:
-        return await asyncio.to_thread(_extract)
-    except Exception as exc:
-        err_str = str(exc)
-        logger.warning("yt-dlp không mở được '%s': %s", q, err_str)
-        # Nếu người dùng chỉ xin nhạc chill/lofi/thư giãn/buồn chung chung mà IP Render bị YouTube chặn bot,
-        # tự động chuyển sang đài Lofi / Acoustic chất lượng cao để trải nghiệm không bị gián đoạn!
+        return await asyncio.to_thread(_extract_ytdlp_sync, yt_target, "youtube", False)
+    except Exception as yt_exc:
+        logger.warning("YouTube không mở trực tiếp được '%s' (%s) -> chuyển sang tìm SoundCloud...", q, yt_exc)
+
+        # Lấy tên bài hát chuẩn để tìm trên SoundCloud
+        search_terms: list[str] = []
+        if clean_yt:
+            yt_title = await _fetch_youtube_oembed_title(clean_yt)
+            if yt_title:
+                search_terms.append(yt_title)
+                short_t = _clean_song_title_for_search(yt_title)
+                if short_t != yt_title:
+                    search_terms.append(short_t)
+        else:
+            search_terms.append(q)
+            short_q = _clean_song_title_for_search(q)
+            if short_q != q:
+                search_terms.append(short_q)
+
+        for term in search_terms:
+            try:
+                sc_info = await asyncio.to_thread(
+                    _extract_ytdlp_sync, f"scsearch1:{term}", "soundcloud_fallback", True
+                )
+                sc_info["title"] = f"{sc_info['title']} (SoundCloud)"
+                return sc_info
+            except Exception as sc_exc:
+                logger.warning("SoundCloud fallback chưa khớp '%s': %s", term, sc_exc)
+
+        # Nếu người dùng xin nhạc chill/lofi/thư giãn chung chung -> phát Đài Radio tương ứng
         if any(w in low for w in ("lofi", "chill", "thư giãn", "nhạc nhẹ", "tâm sự", "ngủ", "piano", "acoustic")):
             fallback_key = "acoustic" if "acoustic" in low else ("ambient" if "ngủ" in low else "lofi")
             st = CURATED_RADIO_STREAMS[fallback_key]
@@ -358,10 +449,12 @@ async def resolve_music_query(query_or_url: str) -> dict[str, Any]:
                 "headers": {},
                 "source": "radio_fallback",
             }
+
+        hint_title = f" ('{search_terms[0]}')" if (clean_yt and search_terms) else ""
         raise RuntimeError(
-            "YouTube đang chặn truy xuất từ IP máy chủ Cloud này (yêu cầu xác minh trình duyệt) hoặc link không hợp lệ. "
-            "Bạn có thể mở các đài Radio Lofi/Acoustic/Jazz tích hợp sẵn hoặc dán link MP3/Radio trực tiếp."
-        ) from exc
+            f"YouTube chặn IP máy chủ Cloud Render tải trực tiếp bài này{hint_title} và không tìm thấy bản thay thế trên SoundCloud. "
+            "Hãy bấm nút '🖥️ Truyền Trực Tiếp Từ Tab YouTube Trình Duyệt' ngay bên dưới (phát được 100% mọi bài trên YouTube!) hoặc tải file MP3 lên."
+        ) from yt_exc
 
 
 async def iter_stream_pcm24k_chunks(

@@ -244,14 +244,30 @@ code{{background:#281e36;color:#7ef0ff;padding:4px 8px;border-radius:6px;font-si
   <!-- TAB 4: YOUTUBE & RADIO MUSIC -->
   <div id="t-music" class="panel">
     <div class="card">
-      <h3>🎵 Phát Nhạc YouTube & Luồng Nhạc Trực Tuyến Ra Loa Robot</h3>
-      <p style="margin:0 0 10px;font-size:12.5px;color:#bca8d1">Bạn cũng có thể nói trực tiếp với robot: <i>"Em ơi mở bài Nơi Này Có Anh trên YouTube nha"</i> hoặc <i>"Mở nhạc Lofi tâm sự đi"</i>.</p>
+      <h3>🖥️ Cách 1 (Mạnh nhất): Truyền Trực Tiếp Từ Tab YouTube / Spotify Trên Máy Tính</h3>
+      <p style="margin:0 0 10px;font-size:12.5px;color:#9ee8ff">Phát được <b>100% mọi bài hát, Playlist Mix YouTube, Spotify, ZingMP3, TikTok</b> đang mở trên trình duyệt của bạn ra thẳng loa Robot theo thời gian thực mà không bao giờ lo YouTube chặn IP máy chủ Cloud! <br>👉 <i>Khi hộp thoại hiện ra, chọn Tab YouTube đang mở và nhớ bật nút <b>"Chia sẻ âm thanh thẻ / Also share tab audio"</b>.</i></p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn purple" id="btn-cast" onclick="startTabCast()">🖥️ Chọn Tab YouTube Để Phát Ra Loa Robot</button>
+        <button class="btn danger" id="btn-cast-stop" style="display:none" onclick="stopTabCast()">⏹ Ngừng Truyền Âm Thanh Tab</button>
+        <span id="cast-status" style="font-size:13px;color:#7dffb3"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>🎵 Cách 2: Tìm Bài Hát / Dán Link YouTube, SoundCloud Hoặc Tải File MP3</h3>
+      <p style="margin:0 0 10px;font-size:12.5px;color:#bca8d1">Tự động lọc sạch link Mix (<code>&amp;list=RD...</code>) và tự động tìm bản nhạc tương ứng trên <b>SoundCloud</b> khi IP Cloud Render bị YouTube giới hạn. Bạn cũng có thể ra lệnh bằng giọng nói: <i>"Em ơi mở bài Nơi Này Có Anh nha"</i>.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input id="m_query" placeholder="Nhập tên bài hát + ca sĩ, link YouTube, hoặc link stream MP3..." onkeydown="if(event.key==='Enter')playMusic()">
+        <input id="m_query" placeholder="Nhập tên bài hát + ca sĩ, link YouTube / SoundCloud, hoặc link MP3..." onkeydown="if(event.key==='Enter')playMusic()">
         <button class="btn" onclick="playMusic()">▶ Phát Ra Loa Robot</button>
         <button class="btn danger" onclick="stopMusic()">⏹ Dừng Nhạc</button>
       </div>
-      <label style="margin-top:16px">📻 Đài Radio Thư Giãn & Tâm Sự 24/7 (Chạy siêu mượt trên Cloud):</label>
+      <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <label style="margin:0;display:inline-flex;align-items:center;cursor:pointer;background:#342449;padding:10px 14px;border-radius:10px;border:1px solid #6b4b8a;color:#fff;font-size:13px">
+          📂 Chọn File Nhạc Từ Máy / Điện Thoại (.mp3, .m4a, .wav)
+          <input type="file" accept="audio/*" style="display:none" onchange="uploadMusicFile(this)">
+        </label>
+      </div>
+      <label style="margin-top:16px">📻 Đài Radio Thư Giãn &amp; Tâm Sự 24/7 (Chạy siêu mượt trên Cloud):</label>
       <div class="radio-grid" id="radio-buttons"></div>
     </div>
   </div>
@@ -505,8 +521,101 @@ async function playMusic(preset){{
 }}
 
 async function stopMusic(){{
+  stopTabCast();
   const r=await fetch('/api/music/stop',{{method:'POST'}});
   if(r.ok)toast('⏹ Đã dừng phát nhạc'); else toast('Chưa có robot nào đang kết nối',true);
+}}
+
+async function uploadMusicFile(inp){{
+  const f=inp.files[0]; if(!f)return;
+  toast('⏳ Đang tải & giải mã file nhạc: '+f.name);
+  try{{
+    const buf=await f.arrayBuffer();
+    const r=await fetch('/api/music/upload?title='+encodeURIComponent(f.name),{{
+      method:'POST',headers:{{'Content-Type':'application/octet-stream'}},body:buf
+    }});
+    const d=await r.json();
+    if(r.ok)toast(`🎶 Đang phát file: ${{d.title}} (${{d.seconds}}s)`);
+    else toast('⚠️ '+(d.detail||'Lỗi phát file'),true);
+  }}catch(e){{toast('⚠️ '+e.message,true);}}
+  finally{{inp.value='';}}
+}}
+
+let _castStream=null, _castCtx=null, _castProc=null, _castWs=null;
+function stopTabCast(){{
+  if(_castProc){{try{{_castProc.disconnect();}}catch(_e){{}}_castProc=null;}}
+  if(_castCtx){{try{{_castCtx.close();}}catch(_e){{}}_castCtx=null;}}
+  if(_castStream){{_castStream.getTracks().forEach(t=>t.stop());_castStream=null;}}
+  if(_castWs){{try{{_castWs.close();}}catch(_e){{}}_castWs=null;}}
+  document.getElementById('btn-cast').style.display='inline-block';
+  document.getElementById('btn-cast-stop').style.display='none';
+  document.getElementById('cast-status').textContent='';
+}}
+
+async function startTabCast(){{
+  stopTabCast();
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia){{
+    toast('Trình duyệt này không hỗ trợ chia sẻ âm thanh Tab (Hãy mở bằng Chrome/Edge trên máy tính)',true);
+    return;
+  }}
+  try{{
+    const stream=await navigator.mediaDevices.getDisplayMedia({{
+      video:true,
+      audio:{{echoCancellation:false,noiseSuppression:false,autoGainControl:false}}
+    }});
+    const aTracks=stream.getAudioTracks();
+    if(!aTracks.length){{
+      stream.getTracks().forEach(t=>t.stop());
+      toast('⚠️ Bạn chưa bật công tắc "Chia sẻ âm thanh thẻ / Share tab audio" khi chọn Tab!',true);
+      return;
+    }}
+    _castStream=stream;
+    const label=aTracks[0].label||'Tab YouTube';
+    const proto=(location.protocol==='https:')?'wss:':'ws:';
+    const ws=new WebSocket(`${{proto}}//${{location.host}}/ws/cast_audio?title=${{encodeURIComponent(label)}}`);
+    ws.binaryType='arraybuffer';
+    _castWs=ws;
+
+    ws.onmessage=(ev)=>{{
+      try{{const d=JSON.parse(ev.data);if(d.error){{toast('⚠️ '+d.error,true);stopTabCast();}}}}catch(_e){{}}
+    }};
+    ws.onclose=()=>stopTabCast();
+    stream.getVideoTracks().forEach(vt=>{{vt.onended=()=>stopTabCast();}});
+    aTracks[0].onended=()=>stopTabCast();
+
+    ws.onopen=()=>{{
+      const AC=window.AudioContext||window.webkitAudioContext;
+      const ctx=new AC({{sampleRate:24000}});
+      _castCtx=ctx;
+      const src=ctx.createMediaStreamSource(new MediaStream([aTracks[0]]));
+      const proc=ctx.createScriptProcessor(2048,2,1);
+      _castProc=proc;
+      let pcmQueue=[];
+      proc.onaudioprocess=(e)=>{{
+        if(!_castWs||_castWs.readyState!==1)return;
+        const ch0=e.inputBuffer.getChannelData(0);
+        const ch1=(e.inputBuffer.numberOfChannels>1)?e.inputBuffer.getChannelData(1):ch0;
+        for(let i=0;i<ch0.length;i++){{
+          let s=(ch0[i]+ch1[i])*0.5;
+          if(s>1)s=1; else if(s<-1)s=-1;
+          pcmQueue.push(s<0?(s*32768)|0:(s*32767)|0);
+        }}
+        while(pcmQueue.length>=1440){{
+          const frame=new Int16Array(pcmQueue.splice(0,1440));
+          _castWs.send(frame.buffer);
+        }}
+      }};
+      src.connect(proc);
+      proc.connect(ctx.destination);
+      document.getElementById('btn-cast').style.display='none';
+      document.getElementById('btn-cast-stop').style.display='inline-block';
+      document.getElementById('cast-status').textContent='🔴 Đang phát trực tiếp âm thanh Tab ra Loa Robot!';
+      toast('🎶 Đang truyền trực tiếp âm thanh Tab sang Loa Robot!');
+    }};
+  }}catch(e){{
+    stopTabCast();
+    if(e.name!=='NotAllowedError')toast('⚠️ '+e.message,true);
+  }}
 }}
 
 async function addMemory(){{
